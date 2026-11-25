@@ -822,6 +822,31 @@ windows with the mouse still requires X11 pointer grabs.
 injects a PS/2 mouse click to select another tag, and verifies that
 Escape returns to Bash.
 
+### Kernel profiler
+
+```sh
+make -C acpi-kernel run-xorg-uefi-profile XORG_DISPLAY=sdl
+```
+
+This boots the same desktop and opens a live web app at
+`http://127.0.0.1:8765/` (`scripts/kprof`). It samples every vCPU with
+host perf events, the same mechanism `perf kvm` uses: `cycles:G` for guest
+code and `cycles:H` for KVM exits and QEMU device emulation on the vCPU
+threads. Guest kernel samples are attributed to `kernel.elf` symbols, and
+AML methods are linked to their `Method` in `kernel/*.asl`. The page shows
+CPUs busy over the whole run, per-vCPU time split into kernel, user, host
+overhead, and idle, the top symbols in any time window you drag out, and
+per-instruction sample counts for a selected symbol. Guest call stacks are
+not available, so time in inlined AML methods counts toward their caller.
+
+It needs KVM and `sudo sysctl kernel.perf_event_paranoid=-1`. Options:
+`PROFILE_PORT` (8765), `PROFILE_PERIOD` (guest cycles per sample, 1000000,
+about 4 kHz per busy vCPU), and `PROFILE_BROWSER=0` to skip opening a
+browser. When QEMU exits, the profile is saved to
+`target/acpi-kernel-xorg-desktop/profiles/kprof-*.json.gz`, and the page
+keeps serving it until Ctrl-C. Open a saved profile with
+`make -C acpi-kernel profile-view PROFILE=<file>`.
+
 ## Fastfetch
 
 The build produces Fastfetch 2.71.0 as a static x86-64 mlibc executable.

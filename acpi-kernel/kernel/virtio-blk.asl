@@ -1,10 +1,13 @@
-    // Transitional PCI virtio-blk. One synchronous request is in flight.
+    // Transitional PCI virtio-blk. The request machinery lives in boot.c
+    // (acpi_blk_*): several requests in flight, writes queued in order,
+    // and completions that do not hold the scheduler lock.
     Name (VBAR, Zero)
     Name (VQUE, Zero)
     Name (VDMA, Zero)
-    Name (VSEQ, Zero)
     Name (VCAP, Zero)
     Name (VFEA, Zero)
+    Name (DBVC, 0x28) // MSI-X vector for request completions
+    Name (DMXA, 0xFFFFFF0000201000) // MSI-X table mapping
 
     Method (VBIO, 3, NotSerialized)
     {
@@ -21,67 +24,133 @@
         VBIO (18, One, 3)
         VFEA = VBIO (Zero, 4, Ones)
         VBIO (4, 4, VFEA & 0x200) // FLUSH
+        // Completions raise MSI-X entry 0. With MSI-X on, the legacy header
+        // grows by the two vector registers, moving the capacity to 24.
+        Local3 = PMSX (Local0, DBVC, DMXA)
+        Local4 = 20
+        If (Local3)
+        {
+            Local4 = 24
+            VBIO (20, 2, 0xFFFF) // no configuration-change vector
+        }
         VBIO (14, 2, Zero)
         Local1 = VBIO (12, 2, Ones)
-        If (Local1 < 3 || Local1 > 128) { Return (Zero) }
+        // Each request takes three descriptors; boot.c wants two at once.
+        If (Local1 < 6 || Local1 > 128) { Return (Zero) }
 
-        // Descriptor and available rings share the first page, used ring the second.
+        // Descriptor and available rings share the first page, used ring the
+        // second. Request headers sit past the available ring (BLK_HEADERS).
         Local2 = PCON (2)
         If (!Local2) { Return (Zero) }
         VQUE = Local2 + HHDO
+        XCLR (VQUE)
+        XCLR (VQUE + PGSZ)
         Local2 = PALC ()
         If (!Local2) { Return (Zero) }
         VDMA = Local2 + HHDO
         XCLR (VDMA)
-        // Header/status occupy unused space beyond the available ring.
-        XSTQ (VQUE, VQUE - HHDO + 0xC00)
-        XSTQ (VQUE + 16, Local2)
-        XSTQ (VQUE + 32, VQUE - HHDO + 0xC10)
         VBIO (8, 4, (VQUE - HHDO) >> 12)
+        If (Local3)
+        {
+            VBIO (22, 2, Zero)
+            If (VBIO (22, 2, Ones)) { Local3 = Zero } // vector rejected: poll
+        }
         VBIO (18, One, 7)
-        VCAP = VBIO (20, 4, Ones) | (VBIO (24, 4, Ones) << 32)
-        // Save the available-ring address, which depends on the queue size.
-        XSTQ (VQUE + 0xC18, VQUE + Local1 * 16)
+        VCAP = VBIO (Local4, 4, Ones) | (VBIO (Local4 + 4, 4, Ones) << 32)
+        Local5 = Local1
+        If (Local3) { Local5 |= 0x10000 }
+        If (VFEA & 0x200) { Local5 |= 0x20000 }
+        If (!XBIN (VQUE, Local5, VBAR, VCAP))
+        {
+            VCAP = Zero
+            Return (Zero)
+        }
+        // Buffers for requests in flight: 64 for reads, the rest for queued
+        // writes (8 MiB in all).
+        Local6 = Zero
+        While (Local6 < 2048)
+        {
+            Local2 = PALC ()
+            If (!Local2) { Break }
+            XBPG (Local2)
+            Increment (Local6)
+        }
+        If (Local6 < 65)
+        {
+            VCAP = Zero
+            Return (Zero)
+        }
         Return (VCAP)
     }
 
-    // type 0 read, 1 write, 4 flush. Data transfers use the DMA page.
+    // Read one sector (Arg2 below PGSZ) or page at sector Arg1 into VDMA
+    // and wait for it. Only the partition and superblock probes use this;
+    // ext4 goes through EXRD, EXBW and EXSY.
     Method (VBRQ, 3, NotSerialized)
     {
-        If (!VCAP || Arg1 >= VCAP || Arg2 > PGSZ || (Arg2 & 511) ||
-            Arg2 / 512 > VCAP - Arg1) { Return (Zero) }
-        XSTQ (VQUE + 0xC00, Arg0)
-        XSTQ (VQUE + 0xC08, Arg1)
-        XSTB (VQUE + 0xC10, 0xFF)
-        Local0 = 0x0001000100000010
-        If (Arg0 == 4) { Local0 = 0x0002000100000010 }
-        XSTQ (VQUE + 8, Local0)
-        Local0 = 0x0002000100000000
-        If (!Arg0) { Local0 |= 0x0000000200000000 }
-        XSTQ (VQUE + 24, Local0 | Arg2)
-        XSTQ (VQUE + 40, 0x0000000200000001)
-        Local0 = XVWD (VQUE + 0xC18, Ones)
-        // Every available entry is descriptor zero. Publish only the index.
-        VSEQ = (VSEQ + One) & 0xFFFF
-        XSTB (Local0 + 3, VSEQ >> 8)
-        XSTB (Local0 + 2, VSEQ)
-        VBIO (16, 2, Zero)
-        // Give the host 30 s of TSC time, not a loop count: amlaot now inlines
-        // the volatile loads, so 10M polls took milliseconds, and a slow host
-        // write or flush killed the disk for good. CTMH is TSC MHz; before
-        // calibration (fstab mount), assume 5 GHz.
-        Local1 = CTMH
-        If (!Local1) { Local1 = 5000 }
-        Local1 = XTSC () + Local1 * 30000000
-        While (ELWD (VQUE + PGSZ, 2, 2) != VSEQ)
+        If (Arg0 || !VCAP) { Return (Zero) }
+        Local0 = Zero
+        If (Arg2 < PGSZ) { Local0 = 4 }
+        Return (XBRD (Arg1, VDMA, Local0) == One)
+    }
+
+    // Disk waits. DKAS allows EXRD to defer a read for the running syscall;
+    // EXRD then sets DKPD and fails, and SYSC parks the task on DKWH to
+    // restart the syscall once the read has completed. A nonzero TSDW
+    // instead waits for that write barrier and then returns from the call.
+    Name (DKAS, Zero)
+    Name (DKPD, Zero)
+    Name (DKWH, Zero)
+
+    Method (DKBK, 1, NotSerialized)
+    {
+        XSTQ (Arg0, DKWH)
+        DKWH = Arg0
+    }
+
+    // Requeue waiters after a completion. Restarting ones simply retry.
+    Method (DKWK, 0, NotSerialized)
+    {
+        Local0 = Zero
+        Local1 = DKWH
+        While (Local1)
         {
-            If (XTSC () > Local1)
+            Local2 = XVWD (Local1, Ones)
+            Local3 = XVWD (Local1 + TSDW, Ones)
+            Local4 = One
+            If (Local3) { Local4 = XBFC (Local3) }
+            If (Local4)
             {
-                VCAP = Zero
-                VBIO (18, One, Zero)
-                Return (Zero)
+                If (Local0) { XSTQ (Local0, Local2) }
+                Else { DKWH = Local2 }
+                If (Local3)
+                {
+                    // Undo the restart and return the barrier's result.
+                    Local5 = XVWD (Local1 + TSFR, Ones)
+                    XSTQ (Local5 + 15 * 8, XVWD (Local5 + 15 * 8, Ones) + 2)
+                    Local6 = Zero
+                    If (Local4 == 2) { Local6 = Zero - 5 } // EIO
+                    XSTQ (Local5 + 14 * 8, Local6)
+                    XSTQ (Local1 + TSDW, Zero)
+                }
+                SQAP (Local1)
             }
+            Else { Local0 = Local1 }
+            Local1 = Local2
         }
-        VBIO (19, One, Ones) // acknowledge device interrupt status
-        Return (!XBYT (VQUE + 0xC10))
+    }
+
+    Method (DKNT, 0, NotSerialized)
+    {
+        If (XBEV ()) { DKWK () }
+    }
+
+    // Park task Arg0 so that its syscall, frame Arg1 with number Arg2, runs
+    // again; with Arg3 nonzero it returns once barrier Arg3 is on disk.
+    Method (DKPK, 4, NotSerialized)
+    {
+        XSTQ (Arg1 + 14 * 8, Arg2)
+        XSTQ (Arg1 + 15 * 8, XVWD (Arg1 + 15 * 8, Ones) - 2)
+        XSTQ (Arg0 + TSDW, Arg3)
+        DKBK (Arg0)
     }

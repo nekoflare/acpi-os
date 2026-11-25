@@ -28,6 +28,8 @@ XMEM call 2 acpi_read_memory
 XMAP call 2 acpi_page_range
 XCR3 call 0 acpi_page_root
 XPIO call 3 acpi_port_io
+XCNQ call 2 acpi_console_queue
+XCNS call 0 acpi_console_sync
 XDWD call 2 acpi_mmio_dword
 XMOV call 3 acpi_copy_memory
 XCLR call 1 acpi_clear_page
@@ -40,6 +42,8 @@ XFBQ call 1 acpi_framebuffer_info
 XPRW call 4 acpi_pixel_row
 XFBL call 3 acpi_framebuffer_blit
 XFBM call 3 acpi_framebuffer_copy
+XFBD call 3 acpi_framebuffer_queue
+XFBX call 0 acpi_framebuffer_flush
 
 # CPU identification. Leaf-1 CPUID varies by CPU, so XCPD stays impure.
 XAPC call 0 acpi_has_apic pure
@@ -63,8 +67,16 @@ XSUL call 0 acpi_scheduler_unlock
 XSLK call 0 acpi_scheduler_lock
 XLKP call 1 acpi_lock_profile
 XKGN call 0 acpi_kernel_mapping_changed
-XKMK call 0 acpi_lock_mark
 XWAI call 1 acpi_wait_irq
 XRUN call 5 acpi_run_task
 XIMG call 2 acpi_image_word
 XCPY call 3 acpi_image_copy
+XBIN call 4 acpi_blk_init
+XBPG call 1 acpi_blk_pool_add
+XBRD call 3 acpi_blk_read
+XBWR call 2 acpi_blk_write
+XBFL call 0 acpi_blk_flush
+XBFS call 0 acpi_blk_flush_seq
+XBFC call 1 acpi_blk_flush_done
+XBEV call 0 acpi_blk_events
+XBPL call 0 acpi_blk_poll

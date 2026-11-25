@@ -121,10 +121,13 @@ _Static_assert(offsetof(struct acpi_cpu_local, user_cr3) == 88, "GS ABI");
 static struct acpi_cpu_local cpu_locals[ACPI_MAX_CPUS];
 static uint64_t cpu_count = 1;
 static volatile uint64_t secondary_cpus_online;
-// A ticket lock: CPUs take the scheduler lock in arrival order, so a CPU that
-// releases and re-acquires it cannot starve the others.
-static uint32_t scheduler_next_ticket;
-static uint32_t scheduler_owner_ticket;
+// A test-and-set lock, not a ticket lock. The host can deschedule any vCPU.
+// A ticket lock hands the lock to the next ticket in order, so when that
+// waiter's vCPU is not running every other CPU spins until the host runs it
+// again; a profile showed all six vCPUs stuck this way for 60-100 ms every
+// few seconds. Here whichever waiter is running takes the lock, as Linux
+// does in guests without paravirtual spinlocks (virt_spin_lock).
+static uint32_t scheduler_locked;
 // Bumped under the lock whenever a kernel mapping is removed or replaced.
 // Each CPU flushes its TLB on acquire only when this has moved since it
 // last flushed, instead of on every acquire.
@@ -165,36 +168,12 @@ static inline uint64_t profile_tsc(void)
     return ((uint64_t)hi << 32) | lo;
 }
 
-// TEMP segment profile: cycles spent holding the lock between consecutive
-// probe points (acquire, XKMK marks, release), keyed by call site.
-struct lock_segment { uint64_t from, to, cycles, count; };
-static struct lock_segment lock_segments[256];
-static uint64_t lock_mark_site, lock_mark_tsc;
-static void lock_segment_dump(void);
-
-static void lock_charge(uint64_t site, uint64_t now)
-{
-    uint64_t key = (lock_mark_site * 31 + site) >> 2;
-    for (unsigned i = 0; i < 256; ++i) {
-        struct lock_segment *seg = &lock_segments[(key + i) & 255];
-        if (!seg->count || (seg->from == lock_mark_site && seg->to == site)) {
-            seg->from = lock_mark_site;
-            seg->to = site;
-            seg->cycles += now - lock_mark_tsc;
-            seg->count++;
-            break;
-        }
-    }
-    lock_mark_site = site;
-    lock_mark_tsc = now;
-}
-
 static void scheduler_acquire(void)
 {
     uint64_t start = profile_tsc();
-    uint32_t ticket = __atomic_fetch_add(&scheduler_next_ticket, 1, __ATOMIC_RELAXED);
-    while (__atomic_load_n(&scheduler_owner_ticket, __ATOMIC_ACQUIRE) != ticket)
-        __asm__ volatile("pause" ::: "memory");
+    while (__atomic_exchange_n(&scheduler_locked, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&scheduler_locked, __ATOMIC_RELAXED))
+            __asm__ volatile("pause" ::: "memory");
     uint64_t got = profile_tsc();
     __atomic_fetch_add(&lock_spin_total, got - start, __ATOMIC_RELAXED);
 
@@ -210,7 +189,6 @@ static void scheduler_acquire(void)
     lock_profile[4] += profile_tsc() - got;
     lock_profile[1]++;
     lock_held_since = got;
-    lock_mark_tsc = got;
 }
 
 static void scheduler_release(void)
@@ -219,7 +197,89 @@ static void scheduler_release(void)
     lock_profile[0] += held;
     if (held > lock_profile[3])
         lock_profile[3] = held;
-    __atomic_store_n(&scheduler_owner_ticket, scheduler_owner_ticket + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_locked, 0, __ATOMIC_RELEASE);
+}
+
+/* Console bytes written by user tasks. Every COM1 access is a VM exit, about
+   10 us a byte, so printing a log line under the scheduler lock stalled every
+   CPU for milliseconds. Producers append under the scheduler lock; the bytes
+   reach COM1 from CPUs that have just released it. Kernel messages print
+   synchronously and drain the ring first, which keeps output in order. */
+#define CONSOLE_RING (64 * 1024)
+#define CONSOLE_DRAIN_BYTES 256 // per release, bounding the delay of the next task
+static uint8_t console_ring[CONSOLE_RING];
+static uint64_t console_head; // advanced by producers under the scheduler lock
+static uint64_t console_tail; // advanced by the console_busy holder
+static uint32_t console_busy;
+
+static bool blk_poll_try(void);
+
+static void console_out(uint8_t byte)
+{
+    uint8_t status;
+    unsigned polls = 100000;
+    do {
+        __asm__ volatile("inb %1, %0" : "=a"(status) : "Nd"((uint16_t)0x3fd));
+    } while (!(status & 0x20) && --polls);
+    __asm__ volatile("outb %0, %1" : : "a"(byte), "Nd"((uint16_t)0x3f8));
+}
+
+static void console_drain(uint64_t limit)
+{
+    uint64_t tail = console_tail;
+    uint64_t head = __atomic_load_n(&console_head, __ATOMIC_ACQUIRE);
+    while (tail != head && limit--) {
+        console_out(console_ring[tail % CONSOLE_RING]);
+        ++tail;
+    }
+    __atomic_store_n(&console_tail, tail, __ATOMIC_RELEASE);
+}
+
+/* Called without the scheduler lock. Another CPU already draining is enough. */
+static void console_drain_unlocked(void)
+{
+    if (__atomic_load_n(&console_tail, __ATOMIC_ACQUIRE) ==
+        __atomic_load_n(&console_head, __ATOMIC_ACQUIRE))
+        return;
+    if (__atomic_exchange_n(&console_busy, 1, __ATOMIC_ACQUIRE))
+        return;
+    console_drain(CONSOLE_DRAIN_BYTES);
+    __atomic_store_n(&console_busy, 0, __ATOMIC_RELEASE);
+}
+
+/* Print every queued byte now, waiting for a concurrent drainer to finish
+   first. Called before a synchronous kernel byte and when the ring is full. */
+uint64_t acpi_console_sync(void)
+{
+    if (__atomic_load_n(&console_tail, __ATOMIC_ACQUIRE) == console_head &&
+        !__atomic_load_n(&console_busy, __ATOMIC_ACQUIRE))
+        return 0;
+    while (__atomic_exchange_n(&console_busy, 1, __ATOMIC_ACQUIRE))
+        __asm__ volatile("pause" ::: "memory");
+    console_drain(UINT64_MAX);
+    __atomic_store_n(&console_busy, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* Queue Length bytes at a mapped kernel Source. Call with the scheduler lock held. */
+uint64_t acpi_console_queue(uint64_t source, uint64_t length)
+{
+    const uint8_t *bytes = (const uint8_t *)source;
+    while (length) {
+        uint64_t head = console_head;
+        uint64_t space = CONSOLE_RING - (head - __atomic_load_n(&console_tail, __ATOMIC_ACQUIRE));
+        if (!space) {
+            acpi_console_sync();
+            continue;
+        }
+        uint64_t count = length < space ? length : space;
+        for (uint64_t i = 0; i < count; ++i)
+            console_ring[(head + i) % CONSOLE_RING] = bytes[i];
+        __atomic_store_n(&console_head, head + count, __ATOMIC_RELEASE);
+        bytes += count;
+        length -= count;
+    }
+    return 0;
 }
 
 // Called with the lock held after a kernel mapping is removed or replaced.
@@ -239,10 +299,6 @@ uint64_t acpi_lock_profile(uint64_t which)
             __atomic_fetch_sub(&lock_spin_total, value, __ATOMIC_RELAXED);
         return value;
     }
-    if (index == 5) {
-        lock_segment_dump();
-        return 0;
-    }
     if (index > 4)
         return 0;
     value = lock_profile[index];
@@ -253,21 +309,14 @@ uint64_t acpi_lock_profile(uint64_t which)
 
 uint64_t acpi_scheduler_unlock(void)
 {
-    lock_charge((uint64_t)__builtin_return_address(0), profile_tsc());
     scheduler_release();
+    console_drain_unlocked();
     return 0;
 }
 
 uint64_t acpi_scheduler_lock(void)
 {
     scheduler_acquire();
-    lock_mark_site = (uint64_t)__builtin_return_address(0);
-    return 0;
-}
-
-uint64_t acpi_lock_mark(void)
-{
-    lock_charge((uint64_t)__builtin_return_address(0), profile_tsc());
     return 0;
 }
 
@@ -276,11 +325,11 @@ uint64_t acpi_schedule_step(void)
 {
     uint64_t result = 0;
     scheduler_acquire();
-    lock_mark_site = 1; // acpi_schedule_step
     if (kernel_context)
         (void)aml_SSTP(kernel_context, &result);
-    lock_charge(2, profile_tsc()); // acpi_schedule_step
     scheduler_release();
+    console_drain_unlocked();
+    blk_poll_try();
     return result;
 }
 
@@ -799,6 +848,72 @@ uint64_t acpi_framebuffer_copy(uint64_t destination, uint64_t source, uint64_t b
     return 0;
 }
 
+/* Framebuffer presents translate user pages under the scheduler lock and
+   queue the resulting spans here; acpi_framebuffer_flush copies them with the
+   lock dropped. The copy is most of a present (milliseconds per frame), and
+   it only reads user memory through the direct map and writes the scanout
+   mapping, both of which stay mapped. A user page freed meanwhile can at
+   worst put stale pixels on screen. Each CPU queues privately. */
+#define FB_SPANS 1024
+#define FB_UNLOCKED_BYTES (64 * 1024) // smaller presents are not worth a relock
+struct fb_span { uint64_t destination, source, bytes; };
+static struct fb_span fb_spans[ACPI_MAX_CPUS][FB_SPANS];
+static uint32_t fb_span_count[ACPI_MAX_CPUS];
+static uint64_t fb_span_bytes[ACPI_MAX_CPUS];
+
+static unsigned fb_span_cpu(void)
+{
+    struct acpi_cpu_local *local = current_cpu();
+    return local ? local->index : 0;
+}
+
+/* Called with the scheduler lock held; returns with it held. */
+uint64_t acpi_framebuffer_flush(void)
+{
+    unsigned cpu = fb_span_cpu();
+    uint32_t count = fb_span_count[cpu];
+    if (!count)
+        return 0;
+    int unlock = fb_span_bytes[cpu] >= FB_UNLOCKED_BYTES &&
+                 __atomic_load_n(&smp_release, __ATOMIC_ACQUIRE);
+    if (unlock)
+        scheduler_release();
+    for (uint32_t i = 0; i < count; ++i)
+        framebuffer_transfer(fb_spans[cpu][i].destination, fb_spans[cpu][i].source,
+                             fb_spans[cpu][i].bytes);
+    if (unlock)
+        scheduler_acquire();
+    fb_span_count[cpu] = 0;
+    fb_span_bytes[cpu] = 0;
+    return 0;
+}
+
+/* Queue a copy of Bytes from a direct-map Source to a scanout Destination. */
+uint64_t acpi_framebuffer_queue(uint64_t destination, uint64_t source, uint64_t bytes)
+{
+    unsigned cpu = fb_span_cpu();
+    if (!bytes)
+        return 0;
+    uint32_t count = fb_span_count[cpu];
+    if (count) {
+        struct fb_span *last = &fb_spans[cpu][count - 1];
+        if (last->destination + last->bytes == destination &&
+            last->source + last->bytes == source) {
+            last->bytes += bytes;
+            fb_span_bytes[cpu] += bytes;
+            return 0;
+        }
+    }
+    if (count == FB_SPANS) {
+        acpi_framebuffer_flush();
+        count = 0;
+    }
+    fb_spans[cpu][count] = (struct fb_span){destination, source, bytes};
+    fb_span_count[cpu] = count + 1;
+    fb_span_bytes[cpu] += bytes;
+    return 0;
+}
+
 static uint64_t shadow_address(uint64_t address)
 {
     return framebuffer_shadow + (address - (uintptr_t)console_framebuffer->address);
@@ -1244,6 +1359,7 @@ static void fault_scan_stack(uint64_t rsp)
 void acpi_log_fatal_vector(uint64_t vector, uint64_t rip, uint64_t error,
                            uint64_t cs, uint64_t cr2, uint64_t rsp)
 {
+    console_drain(CONSOLE_RING); // queued task output precedes the report
     fault_serial_hex("Fatal kernel interrupt vector=0x", vector);
     fault_serial_hex(" RIP=0x", rip);
     fault_serial_hex(" CS=0x", cs);
@@ -1277,13 +1393,501 @@ uint64_t acpi_read_tsc(void)
     return low | ((uint64_t)high << 32);
 }
 
+/* virtio-blk requests. ASL sets the device up (VBIN) and hands over the
+   virtqueue and a pool of pages; this driver keeps several requests in
+   flight and never makes the scheduler lock wait for the host.
+
+   Writes and FLUSH barriers go through one FIFO with at most one request
+   in flight, so the device sees them in program order, as when every
+   request was synchronous: ext4 metadata ordering still holds, but the
+   writer returns once its page is copied. Reads run beside the writes. A
+   read of a block with a queued write is served from the newest queued
+   copy, and a write marks older in-flight reads of its block stale.
+
+   Reads from syscalls that can restart complete asynchronously: the task
+   parks on the ASL disk wait list and retries when blk_events is set.
+   Completions arrive by MSI-X (vector 0x28, handled through TACK) and are
+   also polled by CPUs leaving the scheduler. Every function that touches
+   blk takes blk_lock_word, which nests inside the scheduler lock. */
+#define BLK_SLOTS_MAX 8
+#define BLK_POOL 2048 // pages: read buffers first, then write buffers
+#define BLK_READ_BUFS 64
+#define BLK_WRING 8192
+#define BLK_FLUSH_ENTRY UINT32_C(0xFFFFFFFF)
+#define BLK_HEADERS 0xD00 // per-slot request header and status, in the descriptor page
+#define BLK_TIMEOUT_CYCLES (UINT64_C(30) * 5000000000) // 30 s at up to 5 GHz
+
+enum { BLK_FREE, BLK_QUEUED, BLK_FLIGHT, BLK_DONE };
+enum { SLOT_FREE, SLOT_READ, SLOT_WRITE, SLOT_FLUSH };
+
+struct blk_buf {
+    uint64_t phys, lba, stamp;
+    uint8_t state, stale, error, small;
+};
+
+static struct {
+    uint64_t vque, vque_phys, capacity;
+    uint16_t iobase, avail_idx, used_seen;
+    uint32_t qsize, slots, msix, has_flush, dead, write_error;
+    uint32_t inflight, reads_inflight, write_inflight;
+    uint8_t slot_kind[BLK_SLOTS_MAX];
+    uint32_t slot_buf[BLK_SLOTS_MAX];
+    uint64_t slot_start[BLK_SLOTS_MAX];
+    uint32_t wring[BLK_WRING];
+    uint32_t whead, wtail; // free running; queued writes are [wtail, whead)
+    uint64_t barrier_queued, barrier_done;
+    uint32_t writes_since_barrier;
+    uint32_t nbuf, nread, wfree_top;
+    uint32_t wfree[BLK_POOL];
+    struct blk_buf buf[BLK_POOL];
+} blk;
+static volatile uint32_t blk_ready;
+static uint32_t blk_lock_word;
+static uint32_t blk_events;
+
+static void blk_lock(void)
+{
+    while (__atomic_exchange_n(&blk_lock_word, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&blk_lock_word, __ATOMIC_RELAXED))
+            __asm__ volatile("pause" ::: "memory");
+}
+
+static bool blk_trylock(void)
+{
+    return !__atomic_load_n(&blk_lock_word, __ATOMIC_RELAXED) &&
+           !__atomic_exchange_n(&blk_lock_word, 1, __ATOMIC_ACQUIRE);
+}
+
+static void blk_unlock(void)
+{
+    __atomic_store_n(&blk_lock_word, 0, __ATOMIC_RELEASE);
+}
+
+static uint8_t *blk_page(const struct blk_buf *b)
+{
+    return (uint8_t *)(b->phys + direct_map_offset);
+}
+
+static void blk_desc(unsigned index, uint64_t address, uint32_t length, uint16_t flags,
+                     uint16_t next)
+{
+    volatile uint8_t *d = (volatile uint8_t *)(blk.vque + index * 16);
+    *(volatile uint64_t *)d = address;
+    *(volatile uint32_t *)(d + 8) = length;
+    *(volatile uint16_t *)(d + 12) = flags;
+    *(volatile uint16_t *)(d + 14) = next;
+}
+
+static int blk_free_slot(void)
+{
+    for (unsigned i = 0; i < blk.slots; i++)
+        if (blk.slot_kind[i] == SLOT_FREE)
+            return (int)i;
+    return -1;
+}
+
+// Publish one request: header, optional data page, status.
+static void blk_issue(unsigned slot, uint8_t kind, uint32_t type, uint64_t lba,
+                      uint64_t data, uint32_t length, uint32_t buf)
+{
+    uint64_t header = blk.vque + BLK_HEADERS + slot * 32;
+    uint64_t header_phys = blk.vque_phys + BLK_HEADERS + slot * 32;
+    *(volatile uint32_t *)header = type;
+    *(volatile uint32_t *)(header + 4) = 0;
+    *(volatile uint64_t *)(header + 8) = lba;
+    *(volatile uint8_t *)(header + 16) = 0xFF;
+    unsigned d = slot * 3;
+    if (length) {
+        blk_desc(d, header_phys, 16, 1, (uint16_t)(d + 1));
+        blk_desc(d + 1, data, length, (uint16_t)(type == 0 ? 3 : 1), (uint16_t)(d + 2));
+    } else {
+        blk_desc(d, header_phys, 16, 1, (uint16_t)(d + 2));
+    }
+    blk_desc(d + 2, header_phys + 16, 1, 2, 0);
+    volatile uint16_t *avail = (volatile uint16_t *)(blk.vque + blk.qsize * 16);
+    avail[2 + blk.avail_idx % blk.qsize] = (uint16_t)d;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    blk.avail_idx++;
+    avail[1] = blk.avail_idx;
+    blk.slot_kind[slot] = kind;
+    blk.slot_buf[slot] = buf;
+    blk.slot_start[slot] = profile_tsc();
+    blk.inflight++;
+}
+
+// Start what the free slots allow. One slot is kept for the write lane.
+static void blk_kick(void)
+{
+    bool issued = false;
+    if (blk.dead)
+        return;
+    while (!blk.write_inflight && blk.wtail != blk.whead) {
+        uint32_t entry = blk.wring[blk.wtail % BLK_WRING];
+        if (entry == BLK_FLUSH_ENTRY && !blk.has_flush) {
+            // Without FLUSH the barrier only orders: it is done when reached.
+            blk.wtail++;
+            blk.barrier_done++;
+            __atomic_store_n(&blk_events, 1, __ATOMIC_RELEASE);
+            continue;
+        }
+        int slot = blk_free_slot();
+        if (slot < 0)
+            break;
+        if (entry == BLK_FLUSH_ENTRY) {
+            blk_issue((unsigned)slot, SLOT_FLUSH, 4, 0, 0, 0, entry);
+        } else {
+            struct blk_buf *b = &blk.buf[entry];
+            b->state = BLK_FLIGHT;
+            blk_issue((unsigned)slot, SLOT_WRITE, 1, b->lba, b->phys, 4096, entry);
+        }
+        blk.write_inflight = 1;
+        issued = true;
+    }
+    for (uint32_t i = 0; i < blk.nread && blk.reads_inflight + 1 < blk.slots; i++) {
+        struct blk_buf *b = &blk.buf[i];
+        if (b->state != BLK_QUEUED)
+            continue;
+        int slot = blk_free_slot();
+        if (slot < 0)
+            break;
+        b->state = BLK_FLIGHT;
+        blk_issue((unsigned)slot, SLOT_READ, 0, b->lba, b->phys, b->small ? 512 : 4096, i);
+        blk.reads_inflight++;
+        issued = true;
+    }
+    if (issued)
+        __asm__ volatile("outw %0, %1" : : "a"((uint16_t)0), "Nd"((uint16_t)(blk.iobase + 16)) : "memory");
+}
+
+static void blk_complete(unsigned slot, bool ok)
+{
+    uint8_t kind = blk.slot_kind[slot];
+    uint32_t index = blk.slot_buf[slot];
+    blk.slot_kind[slot] = SLOT_FREE;
+    blk.inflight--;
+    if (kind == SLOT_READ) {
+        struct blk_buf *b = &blk.buf[index];
+        blk.reads_inflight--;
+        if (b->stale) {
+            b->state = BLK_FREE;
+        } else {
+            b->state = BLK_DONE;
+            b->error = !ok;
+            b->stamp = profile_tsc();
+        }
+    } else {
+        if (!ok)
+            blk.write_error = 1;
+        if (kind == SLOT_WRITE) {
+            blk.buf[index].state = BLK_FREE;
+            blk.wfree[blk.wfree_top++] = index;
+        } else {
+            blk.barrier_done++;
+        }
+        blk.write_inflight = 0;
+        blk.wtail++;
+    }
+    __atomic_store_n(&blk_events, 1, __ATOMIC_RELEASE);
+}
+
+// The host stopped answering: fail everything and stop using the device.
+static void blk_fail_all(void)
+{
+    blk.dead = 1;
+    blk.write_error = 1;
+    __asm__ volatile("outb %0, %1" : : "a"((uint8_t)0), "Nd"((uint16_t)(blk.iobase + 18)) : "memory");
+    for (unsigned i = 0; i < blk.slots; i++)
+        if (blk.slot_kind[i] != SLOT_FREE)
+            blk_complete(i, false);
+    for (uint32_t i = 0; i < blk.nread; i++)
+        if (blk.buf[i].state == BLK_QUEUED) {
+            blk.buf[i].state = BLK_DONE;
+            blk.buf[i].error = 1;
+        }
+    while (blk.wtail != blk.whead) {
+        uint32_t entry = blk.wring[blk.wtail++ % BLK_WRING];
+        if (entry != BLK_FLUSH_ENTRY) {
+            blk.buf[entry].state = BLK_FREE;
+            blk.wfree[blk.wfree_top++] = entry;
+        }
+    }
+    blk.barrier_done = blk.barrier_queued;
+    __atomic_store_n(&blk_events, 1, __ATOMIC_RELEASE);
+}
+
+static bool blk_poll_locked(void)
+{
+    bool progress = false;
+    volatile uint16_t *used = (volatile uint16_t *)(blk.vque + PAGE_SIZE);
+    while (blk.used_seen != used[1]) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        volatile uint32_t *elem =
+            (volatile uint32_t *)(blk.vque + PAGE_SIZE + 4 + (blk.used_seen % blk.qsize) * 8);
+        uint32_t slot = elem[0] / 3;
+        blk.used_seen++;
+        if (slot >= blk.slots || blk.slot_kind[slot] == SLOT_FREE)
+            continue;
+        uint8_t status = *(volatile uint8_t *)(blk.vque + BLK_HEADERS + slot * 32 + 16);
+        blk_complete(slot, status == 0);
+        progress = true;
+    }
+    if (progress) {
+        if (!blk.msix) {
+            uint8_t isr; // deassert INTx
+            __asm__ volatile("inb %1, %0" : "=a"(isr) : "Nd"((uint16_t)(blk.iobase + 19)));
+            (void)isr;
+        }
+        blk_kick();
+    } else if (blk.inflight) {
+        uint64_t now = profile_tsc();
+        for (unsigned i = 0; i < blk.slots; i++)
+            if (blk.slot_kind[i] != SLOT_FREE && now - blk.slot_start[i] > BLK_TIMEOUT_CYCLES) {
+                blk_fail_all();
+                return true;
+            }
+    }
+    return progress;
+}
+
+// Called without the scheduler lock by CPUs leaving it or idling.
+static bool blk_poll_try(void)
+{
+    if (!blk_ready || !__atomic_load_n(&blk.inflight, __ATOMIC_RELAXED) || !blk_trylock())
+        return false;
+    bool progress = blk_poll_locked();
+    blk_unlock();
+    return progress;
+}
+
+uint64_t acpi_blk_init(uint64_t vque, uint64_t config, uint64_t iobase, uint64_t capacity)
+{
+    blk_ready = 0;
+    blk.vque = vque;
+    blk.vque_phys = vque - direct_map_offset;
+    blk.qsize = (uint32_t)(config & 0xFFFF);
+    blk.msix = (config >> 16) & 1;
+    blk.has_flush = (config >> 17) & 1;
+    blk.iobase = (uint16_t)iobase;
+    blk.capacity = capacity;
+    blk.slots = blk.qsize / 3;
+    if (blk.slots > BLK_SLOTS_MAX)
+        blk.slots = BLK_SLOTS_MAX;
+    blk.avail_idx = blk.used_seen = 0;
+    return blk.slots >= 2;
+}
+
+// Hand page Arg0 (physical) to the driver. The first BLK_READ_BUFS become
+// read buffers. Requests start once there is a write buffer too.
+uint64_t acpi_blk_pool_add(uint64_t phys)
+{
+    if (blk.nbuf >= BLK_POOL || blk.slots < 2)
+        return 0;
+    uint32_t index = blk.nbuf++;
+    blk.buf[index].phys = phys;
+    blk.buf[index].state = BLK_FREE;
+    if (index < BLK_READ_BUFS)
+        blk.nread = index + 1;
+    else
+        blk.wfree[blk.wfree_top++] = index;
+    if (blk.wfree_top)
+        blk_ready = 1;
+    return 1;
+}
+
+#define BLK_CLAIM_CYCLES UINT64_C(5000000000) // about a second
+
+/* A free read buffer, else a completed one nobody claimed. A deferred read
+   leaves its data for the restarted syscall, so for those (Arg0) only a
+   result unclaimed for about a second is recycled, unless no request is in
+   flight to wake anybody. */
+static int blk_alloc_read(bool async)
+{
+    int oldest = -1;
+    for (uint32_t i = 0; i < blk.nread; i++) {
+        if (blk.buf[i].state == BLK_FREE)
+            return (int)i;
+        if (blk.buf[i].state == BLK_DONE &&
+            (oldest < 0 || blk.buf[i].stamp < blk.buf[oldest].stamp))
+            oldest = (int)i;
+    }
+    if (oldest >= 0 && async && blk.reads_inflight &&
+        profile_tsc() - blk.buf[oldest].stamp < BLK_CLAIM_CYCLES)
+        return -1;
+    return oldest;
+}
+
+/* Read the block at sector Arg0 into Arg1. Arg2 bit 0 allows deferring,
+   bit 2 reads one sector instead of a page. Returns 1 when Arg1 holds the
+   data, 2 when the read is pending (retry after blk_events), 0 on error. */
+uint64_t acpi_blk_read(uint64_t lba, uint64_t dest, uint64_t flags)
+{
+    bool async = flags & 1, small = flags & 4;
+    uint32_t length = small ? 512 : 4096;
+    if (!blk_ready || lba >= blk.capacity || length / 512 > blk.capacity - lba)
+        return 0;
+    blk_lock();
+    if (blk.dead) {
+        blk_unlock();
+        return 0;
+    }
+    if (!small) {
+        for (uint32_t i = blk.whead; i != blk.wtail;) {
+            uint32_t entry = blk.wring[--i % BLK_WRING];
+            if (entry != BLK_FLUSH_ENTRY && blk.buf[entry].lba == lba) {
+                __builtin_memcpy((void *)dest, blk_page(&blk.buf[entry]), 4096);
+                blk_unlock();
+                return 1;
+            }
+        }
+    }
+    int index = -1;
+    for (uint32_t i = 0; i < blk.nread; i++) {
+        struct blk_buf *b = &blk.buf[i];
+        if (b->state != BLK_FREE && !b->stale && b->lba == lba && b->small == small) {
+            index = (int)i;
+            break;
+        }
+    }
+    if (index < 0) {
+        index = blk_alloc_read(async);
+        while (index < 0) {
+            if (async) {
+                blk_unlock();
+                return 2; // every buffer is in flight; their completions wake us
+            }
+            blk_poll_locked();
+            if (blk.dead) {
+                blk_unlock();
+                return 0;
+            }
+            __asm__ volatile("pause" ::: "memory");
+            index = blk_alloc_read(false);
+        }
+        struct blk_buf *b = &blk.buf[index];
+        b->lba = lba;
+        b->small = small;
+        b->stale = 0;
+        b->error = 0;
+        b->state = BLK_QUEUED;
+        blk_kick();
+    }
+    struct blk_buf *b = &blk.buf[index];
+    if (async && b->state != BLK_DONE) {
+        blk_unlock();
+        return 2;
+    }
+    while (b->state != BLK_DONE) {
+        if (!blk_poll_locked())
+            __asm__ volatile("pause" ::: "memory");
+    }
+    uint64_t result = !b->error;
+    if (result)
+        __builtin_memcpy((void *)dest, blk_page(b), length);
+    b->state = BLK_FREE;
+    blk_unlock();
+    return result;
+}
+
+// Queue a copy of the page at Arg1 for sector Arg0. Returns 0 once a write
+// has failed or the device is gone.
+uint64_t acpi_blk_write(uint64_t lba, uint64_t source)
+{
+    if (!blk_ready || lba >= blk.capacity || 8 > blk.capacity - lba)
+        return 0;
+    blk_lock();
+    for (uint32_t i = 0; i < blk.nread; i++) {
+        struct blk_buf *b = &blk.buf[i];
+        if (b->state == BLK_FREE || b->lba != lba || b->small)
+            continue;
+        if (b->state == BLK_FLIGHT)
+            b->stale = 1;
+        else
+            b->state = BLK_FREE;
+    }
+    while (!blk.wfree_top && !blk.dead) {
+        if (!blk_poll_locked())
+            __asm__ volatile("pause" ::: "memory");
+    }
+    if (blk.dead || blk.write_error) {
+        blk_unlock();
+        return 0;
+    }
+    uint32_t index = blk.wfree[--blk.wfree_top];
+    struct blk_buf *b = &blk.buf[index];
+    __builtin_memcpy(blk_page(b), (const void *)source, 4096);
+    b->lba = lba;
+    b->state = BLK_QUEUED;
+    blk.wring[blk.whead++ % BLK_WRING] = index;
+    blk.writes_since_barrier = 1;
+    blk_kick();
+    blk_unlock();
+    return 1;
+}
+
+// Queue a FLUSH after the writes queued so far. Returns 0 after an error.
+uint64_t acpi_blk_flush(void)
+{
+    if (!blk_ready)
+        return 0;
+    blk_lock();
+    uint64_t ok = !blk.dead && !blk.write_error;
+    if (ok && blk.writes_since_barrier) {
+        blk.wring[blk.whead++ % BLK_WRING] = BLK_FLUSH_ENTRY;
+        blk.barrier_queued++;
+        blk.writes_since_barrier = 0;
+        blk_kick();
+    }
+    blk_unlock();
+    return ok;
+}
+
+// The barrier a caller of acpi_blk_flush must wait for.
+uint64_t acpi_blk_flush_seq(void)
+{
+    blk_lock();
+    uint64_t seq = blk.barrier_queued;
+    blk_unlock();
+    return seq;
+}
+
+// 1 when barrier Arg0 is on the disk, 0 while pending, 2 after an error.
+uint64_t acpi_blk_flush_done(uint64_t seq)
+{
+    blk_lock();
+    uint64_t result = blk.write_error ? 2 : blk.barrier_done >= seq;
+    blk_unlock();
+    return result;
+}
+
+// Nonzero once since the last call when a request has completed.
+uint64_t acpi_blk_events(void)
+{
+    return __atomic_exchange_n(&blk_events, 0, __ATOMIC_ACQ_REL);
+}
+
+uint64_t acpi_blk_poll(void)
+{
+    if (blk_ready) {
+        blk_lock();
+        blk_poll_locked();
+        blk_unlock();
+    }
+    return 0;
+}
+
 /* Wait for an interrupt when no task is currently running. */
 uint64_t acpi_wait_irq(uint64_t cycles)
 {
     struct acpi_cpu_local *local = current_cpu();
     if (!local) return 0;
     local->irq_pending = 0;
-    if (cycles) {
+    if (!cycles && blk_ready && !blk.msix && __atomic_load_n(&blk.inflight, __ATOMIC_RELAXED)) {
+        // No disk interrupt: poll the device until it or an interrupt has news.
+        __asm__ volatile("sti" : : : "memory");
+        while (!local->irq_pending && !blk_poll_try())
+            __asm__ volatile("pause");
+        __asm__ volatile("cli" : : : "memory");
+    } else if (cycles) {
         uint64_t start = acpi_read_tsc();
         __asm__ volatile("sti" : : : "memory");
         while (!local->irq_pending && acpi_read_tsc() - start < cycles)
@@ -1393,26 +1997,4 @@ _Noreturn void _start(void)
     }
     for (;;)
         __asm__ volatile("cli; hlt");
-}
-
-// TEMP: print and clear the segment profile, largest first.
-static void lock_segment_dump(void)
-{
-    for (unsigned printed = 0; printed < 40; ++printed) {
-        struct lock_segment *best = 0;
-        for (unsigned i = 0; i < 256; ++i)
-            if (lock_segments[i].count && (!best || lock_segments[i].cycles > best->cycles))
-                best = &lock_segments[i];
-        if (!best)
-            break;
-        fault_serial_hex("KSEG from=", best->from);
-        fault_serial_hex(" to=", best->to);
-        fault_serial_hex(" cycles=", best->cycles);
-        fault_serial_hex(" n=", best->count);
-        fault_serial_write("\r\n");
-        best->count = 0;
-        best->cycles = 0;
-    }
-    for (unsigned i = 0; i < 256; ++i)
-        lock_segments[i] = (struct lock_segment){0};
 }

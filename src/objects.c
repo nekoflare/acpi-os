@@ -366,8 +366,18 @@ static bool mark(value v, unsigned depth)
     return true;
 }
 
+/* List head left by the most recent collection, in any context. While a
+   context's head still equals it, nothing was allocated since that sweep, so
+   marking every slot again (the bulk of the cost) would find at most garbage
+   that predates it; that waits for the next collection that follows an
+   allocation. A stale match from another context only defers reclamation. */
+static allocation *collected_head;
+
 void aml_objects_collect(aml_context *ctx)
 {
+    if (!ctx->allocations ||
+        ctx->allocations == __atomic_load_n(&collected_head, __ATOMIC_RELAXED))
+        return;
     bool complete = true;
     for (uint64_t i = 0; complete && i < ctx->slot_count; ++i)
         complete = mark(ctx->slots[i], 64);
@@ -383,6 +393,8 @@ void aml_objects_collect(aml_context *ctx)
             link = &entry->next;
         }
     }
+    if (complete)
+        __atomic_store_n(&collected_head, ctx->allocations, __ATOMIC_RELAXED);
 }
 
 static bool is_reference(value v)

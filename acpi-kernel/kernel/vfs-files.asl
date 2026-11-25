@@ -341,6 +341,12 @@
         Local3 = XVWD (Local0 + VNSZ, Ones)
         If (Local1 & 0x400) { Local2 = Local3 }
         If (Local2 > VFMX - Arg3) { Return (Zero - 27) }
+        // ext4 could not write the file back past EXFX.
+        Local5 = XVWD (Local0 + VNFS, Ones)
+        If (Local5)
+        {
+            If (Local2 + Arg3 > EXFX (Local5)) { Return (Zero - 27) }
+        }
         Local4 = Local2 + Arg3
         If (!VGRW (Local0, Local4)) { Return (Zero - 12) }
         // URNG has checked the source, so the copy below cannot fail and
@@ -693,6 +699,11 @@
         If (!(XVWD (Arg0 + 40, Ones) & 3)) { Return (Zero - 22) }
         If (Arg1 >> 63) { Return (Zero - 22) }
         If (Arg1 > VFMX) { Return (Zero - 27) } // EFBIG
+        Local1 = XVWD (Local0 + VNFS, Ones)
+        If (Local1)
+        {
+            If (Arg1 > EXFX (Local1)) { Return (Zero - 27) }
+        }
         If (!XVWD (Local0 + VNMD, Ones)) { Return (Zero - 22) }
         If (XVWD (Local0 + VNTY, Ones) != 8) { Return (Zero - 22) }
         Local1 = XVWD (Local0 + VNSZ, Ones)

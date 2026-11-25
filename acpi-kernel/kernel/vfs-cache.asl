@@ -439,12 +439,16 @@
                 }
                 If (!Local7) { Local6 = VPOP (Arg0, Local1, Zero) }
                 Else { Local6 = VPOP (Arg0, Local1, Local3) }
+                // A deferred read: queue the rest of the range too, so the
+                // restarted call finds all of it.
+                If (Local6 && DKPD) { Local6 = Zero }
                 If (Local6) { Break }
             }
             Increment (Local1)
         }
         EXVL = Local5
         VEPN = Zero
+        If (DKPD) { Return (Zero - 5) }
         Return (Local6)
     }
 

@@ -81,9 +81,14 @@
             XMOV (Arg1, Local1, PGSZ)
             Return (One)
         }
-        If (!VBRQ (Zero, Local0, PGSZ)) { Return (Zero) }
-        XMOV (Arg1, VDMA, PGSZ)
-        EXCF (Local0, VDMA)
+        Local1 = XBRD (Local0, Arg1, DKAS)
+        If (Local1 == 2)
+        {
+            DKPD = One // pending; the syscall restarts when it completes
+            Return (Zero)
+        }
+        If (!Local1) { Return (Zero) }
+        EXCF (Local0, Arg1)
         Return (One)
     }
 

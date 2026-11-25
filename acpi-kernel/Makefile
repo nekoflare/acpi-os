@@ -442,19 +442,48 @@ xorg-desktop-image: $(XORG_DISK)
 xorg-restage:
 	XORG_RESTAGE=1 $(MAKE) -W scripts/pack-xorg-disk.sh $(XORG_DISK)
 
+XORG_QEMU_ARGS = -m 8G -accel $(XORG_ACCEL) -cpu $(XORG_CPU) -smp $(SMP_CPUS) -no-reboot \
+	-monitor unix:"$(XORG_DESKTOP_BUILD)/monitor.sock",server=on,wait=off \
+	$(if $(XORG_DISPLAY),-display $(XORG_DISPLAY)) \
+	$(if $(XORG_VGAMEM),-global VGA.vgamem_mb=$(XORG_VGAMEM)) \
+	-chardev stdio,id=serial,logfile="$(XORG_DESKTOP_BUILD)/serial.log",logappend=off -serial chardev:serial \
+	-drive if=pflash,format=raw,readonly=on,file="$(OVMF)" \
+	-drive if=none,id=system,format=raw,file="$(XORG_DISK)" \
+	-device virtio-blk-pci,drive=system,disable-modern=on,queue-size=16 \
+	-netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,romfile=
+
 run-xorg-uefi: private SMP_CPUS = 6
 run-xorg-uefi: xorg-desktop-image
 	@echo "X.Org VM: accel=$(XORG_ACCEL) cpu=$(XORG_CPU) vcpus=$(SMP_CPUS)"
 	@echo "X.Org serial log: $(XORG_DESKTOP_BUILD)/serial.log"
-	flock -n "$(XORG_DISK).lock" $(QEMU) -m 8G -accel $(XORG_ACCEL) -cpu $(XORG_CPU) -smp $(SMP_CPUS) -no-reboot \
-		-monitor unix:"$(XORG_DESKTOP_BUILD)/monitor.sock",server=on,wait=off \
-		$(if $(XORG_DISPLAY),-display $(XORG_DISPLAY)) \
-		$(if $(XORG_VGAMEM),-global VGA.vgamem_mb=$(XORG_VGAMEM)) \
-		-chardev stdio,id=serial,logfile="$(XORG_DESKTOP_BUILD)/serial.log",logappend=off -serial chardev:serial \
-		-drive if=pflash,format=raw,readonly=on,file="$(OVMF)" \
-		-drive if=none,id=system,format=raw,file="$(XORG_DISK)" \
-		-device virtio-blk-pci,drive=system,disable-modern=on,queue-size=16 \
-		-netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,romfile=
+	flock -n "$(XORG_DISK).lock" $(QEMU) $(XORG_QEMU_ARGS)
+
+# The desktop VM with the live kernel profiler (scripts/kprof): host perf
+# events sample every vCPU and a web app at PROFILE_PORT shows where the
+# guest spends its time. Needs KVM and kernel.perf_event_paranoid <= 0.
+# PROFILE_PERIOD is guest cycles per sample (1000000 = ~4 kHz per busy vCPU);
+# PROFILE_BROWSER=0 skips opening the browser. Profiles are saved in
+# $(XORG_DESKTOP_BUILD)/profiles; view one again with
+#   make -C acpi-kernel profile-view PROFILE=<file>
+PROFILE_PORT ?= 8765
+PROFILE_PERIOD ?= 1000000
+PROFILE_BROWSER ?= 1
+PROFILE_DIR ?= $(XORG_DESKTOP_BUILD)/profiles
+KPROF := python3 scripts/kprof/kprof.py --port $(PROFILE_PORT) --browser $(PROFILE_BROWSER) \
+	--elf "$(XORG_DESKTOP_BUILD)/kernel.elf" --asl-dir kernel --out "$(PROFILE_DIR)"
+
+.PHONY: run-xorg-uefi-profile profile-view
+run-xorg-uefi-profile: private SMP_CPUS = 6
+run-xorg-uefi-profile: xorg-desktop-image
+	@test "$(XORG_ACCEL)" = kvm || { echo "The profiler needs KVM (/dev/kvm)."; exit 1; }
+	@echo "X.Org VM: accel=$(XORG_ACCEL) cpu=$(XORG_CPU) vcpus=$(SMP_CPUS)"
+	@echo "X.Org serial log: $(XORG_DESKTOP_BUILD)/serial.log"
+	@echo "Profiler: http://127.0.0.1:$(PROFILE_PORT)/ (log: $(PROFILE_DIR)/kprof.log)"
+	$(KPROF) --period $(PROFILE_PERIOD) --lock "$(XORG_DISK).lock" -- $(QEMU) $(XORG_QEMU_ARGS)
+
+profile-view:
+	@test -n "$(PROFILE)" || { echo "Set PROFILE to a saved kprof-*.json.gz (see $(PROFILE_DIR))."; exit 1; }
+	$(KPROF) --load "$(PROFILE)"
 
 .PHONY: dwm
 dwm: $(DWM_BUILD)/dwm

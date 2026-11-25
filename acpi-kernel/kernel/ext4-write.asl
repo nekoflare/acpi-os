@@ -22,11 +22,11 @@
         If (Arg0 < XVWD (EXVL + EXBL, Ones))
         {
             Local0 = XVWD (EXVL, Ones) + Arg0 * 8
-            XMOV (VDMA, Arg1, PGSZ)
-            If (VBRQ (One, Local0, PGSZ))
+            // Queued, not waited for: XBWR copies the page.
+            If (XBWR (Local0, Arg1))
             {
                 Local1 = EXCG (Local0)
-                If (Local1) { XMOV (Local1, VDMA, PGSZ) }
+                If (Local1 && Local1 != Arg1) { XMOV (Local1, Arg1, PGSZ) }
                 Return (One)
             }
             EXCX (Local0)
@@ -35,10 +35,12 @@
         Return (Zero)
     }
 
+    // Queue a barrier after the writes so far: a FLUSH, so later writes
+    // reach the disk only after these are stable. Callers that must wait
+    // for it (fsync, sync) use XBFS and XBFC.
     Method (EXSY, 0, NotSerialized)
     {
-        If (!(VFEA & 0x200)) { Return (One) }
-        If (VBRQ (4, Zero, Zero)) { Return (One) }
+        If (XBFL ()) { Return (One) }
         XSTQ (EXVL + EXRW, Zero)
         Return (Zero)
     }
@@ -310,6 +312,117 @@
         Return (One)
     }
 
+    // Writable files keep at most four inline extents (EXEC). An extent is
+    // one free run inside a block group (EXAG), and without flex_bg each
+    // group starts with its bitmaps and inode table, so a run is at most the
+    // rest of the group (16 blocks spare for superblock backups), and never
+    // over the 0x8000 blocks an initialized extent can cover. Mount Arg0's
+    // largest writable file, in bytes:
+    Method (EXFX, 1, NotSerialized)
+    {
+        Local0 = XVWD (Arg0 + EXBG, Ones) -
+            XVWD (Arg0 + EXIG, Ones) * XVWD (Arg0 + EXIS, Ones) / PGSZ - 16
+        If (Local0 > 0x8000) { Local0 = 0x8000 }
+        If (Local0 >> 63) { Local0 = Zero }
+        Return (Local0 * 4 * PGSZ)
+    }
+    Name (EXNR, Buffer (64) {}) // Runs EXSZ allocated: start and length, 8 bytes each
+    Name (EXNN, Zero) // Runs in EXNR
+
+    // The block holding logical block Arg0 of the runs in EXNR, or zero.
+    Method (EXRR, 1, NotSerialized)
+    {
+        Local0 = XADR (EXNR)
+        Local1 = Zero
+        While (Local1 < EXNN)
+        {
+            Local2 = XVWD (Local0 + 8, Ones)
+            If (Arg0 < Local2) { Return (XVWD (Local0, Ones) + Arg0) }
+            Arg0 -= Local2
+            Local0 += 16
+            Increment (Local1)
+        }
+        Return (Zero)
+    }
+
+    // Free the runs in EXNR.
+    Method (EXNF, 0, NotSerialized)
+    {
+        While (EXNN)
+        {
+            Decrement (EXNN)
+            Local0 = XADR (EXNR) + EXNN * 16
+            EXAL (Zero, XVWD (Local0 + 8, Ones), XVWD (Local0, Ones), Zero, Zero)
+        }
+    }
+
+    // Allocate Arg0 blocks into EXNR as at most four runs. Each run is the
+    // longest that fits, halving the request down to what the remaining
+    // runs still need. Returns One, or zero with nothing left allocated.
+    Method (EXNA, 1, NotSerialized)
+    {
+        EXNN = Zero
+        Local0 = XVWD (EXVL + EXBG, Ones)
+        If (Local0 > 0x8000) { Local0 = 0x8000 }
+        While (Arg0)
+        {
+            If (EXNN >= 4)
+            {
+                EXNF ()
+                Return (Zero)
+            }
+            Local1 = (Arg0 + 3 - EXNN) / (4 - EXNN) // Shortest useful run
+            Local2 = Arg0
+            If (Local2 > Local0) { Local2 = Local0 }
+            While (One)
+            {
+                // Leave room to grow in place, so relocation stays rare.
+                If (!EXNN)
+                {
+                    EXSW = Local2 * 2
+                    If (EXSW > 0x8000) { EXSW = 0x8000 }
+                }
+                Local3 = EXAL (Zero, Local2, Ones, One, Zero)
+                EXSW = Zero
+                If (Local3 || !XVWD (EXVL + EXRW, Ones)) { Break }
+                If (Local2 <= Local1) { Break }
+                Local2 /= 2
+                If (Local2 < Local1) { Local2 = Local1 }
+            }
+            If (!Local3)
+            {
+                EXNF ()
+                Return (Zero)
+            }
+            Local4 = XADR (EXNR) + EXNN * 16
+            XSTQ (Local4, Local3)
+            XSTQ (Local4 + 8, Local2)
+            Increment (EXNN)
+            Arg0 -= Local2
+        }
+        Return (One)
+    }
+
+    // EXHD for size Arg1 with the runs in EXNR as consecutive extents.
+    Method (EXHN, 2, NotSerialized)
+    {
+        EXHD (Arg0, Arg1, Zero, Zero)
+        Local0 = Zero // Logical start of the next extent
+        Local1 = Zero
+        While (Local1 < EXNN)
+        {
+            Local2 = Arg0 + 52 + Local1 * 12
+            Local3 = XADR (EXNR) + Local1 * 16
+            EXLE (Local2, Zero, Local0, 4)
+            EXLE (Local2, 4, XVWD (Local3 + 8, Ones), 2)
+            EXLE (Local2, 8, XVWD (Local3, Ones), 4)
+            Local0 += XVWD (Local3 + 8, Ones)
+            Increment (Local1)
+        }
+        EXLE (Arg0, 42, EXNN, 2)
+        EXLE (Arg0, 28, Local0 * 8, 4)
+    }
+
     // Resize regular files and directory block storage. The common growth path
     // extends an existing contiguous extent; fragmentation falls back to a
     // replacement run. Newly allocated space is zeroed before publication.
@@ -322,6 +435,7 @@
         Local3 = (Arg1 + PGSZ - One) / PGSZ
         Local4 = (Local2 + PGSZ - One) / PGSZ
         If (Arg1 == Local2) { Return (Zero) }
+        If (Local3 * PGSZ > EXFX (EXVL)) { Return (Zero - 27) } // EFBIG
         If (Local3 == Local4)
         {
             EXLE (Local0, 4, Arg1, 4)
@@ -339,20 +453,22 @@
         XMOV (XADR (EXOL), Local0 + 52, 48)
         Local5 = Zero
         Local6 = Zero
+        EXNN = Zero
         If (Local3 && Local1 == One && !ELWD (Local0, 52, 4) &&
-            ELWD (Local0, 56, 2) == Local4 && Local3 > Local4)
+            ELWD (Local0, 56, 2) == Local4 && Local3 > Local4 && Local3 <= 0x8000)
         {
             Local5 = ELWD (Local0, 60, 4)
             Local6 = EXAL (Zero, Local3 - Local4, Local5 + Local4, One, Zero)
+            If (Local6)
+            {
+                XSTQ (XADR (EXNR), Local5)
+                XSTQ (XADR (EXNR) + 8, Local3)
+                EXNN = One
+            }
         }
         If (Local3 && !Local6)
         {
-            // Leave room to grow in place, so relocation stays rare.
-            EXSW = Local3 * 2
-            If (EXSW > 0x8000) { EXSW = 0x8000 }
-            Local5 = EXAL (Zero, Local3, Ones, One, Zero)
-            EXSW = Zero
-            If (!Local5)
+            If (!EXNA (Local3))
             {
                 If (!XVWD (EXVL + EXRW, Ones)) { Return (Zero - 5) }
                 Return (Zero - 28)
@@ -367,11 +483,12 @@
             {
                 Local0 = EXMP (EXIR (Arg0), Local7)
             }
+            Local2 = EXRR (Local7)
             If (Local0 == Ones)
             {
-                If (!EXZW (Local5 + Local7, Local7)) { Return (Zero - 5) }
+                If (!EXZW (Local2, Local7)) { Return (Zero - 5) }
             }
-            ElseIf (!Local0 || !EXRD (Local0, EXDB) || !EXBW (Local5 + Local7, EXDB))
+            ElseIf (!Local0 || !EXRD (Local0, EXDB) || !EXBW (Local2, EXDB))
             {
                 Return (Zero - 5)
             }
@@ -379,7 +496,7 @@
         }
         Local0 = EXIR (Arg0)
         If (!Local0) { Return (Zero - 5) }
-        EXHD (Local0, Arg1, Local5, Local3)
+        EXHN (Local0, Arg1)
         If (!EXBW (EXIB, EXIN)) { Return (Zero - 5) }
         If (!Local6)
         {

@@ -8,6 +8,10 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     External (XPRW, MethodObj)
     External (XFBL, MethodObj)
     External (XFBM, MethodObj)
+    External (XFBD, MethodObj)
+    External (XFBX, MethodObj)
+    External (XCNQ, MethodObj)
+    External (XCNS, MethodObj)
     External (XAPC, MethodObj)
     External (XCPU, MethodObj)
     External (XCPD, MethodObj)
@@ -28,9 +32,17 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     External (XSLK, MethodObj)
     External (XLKP, MethodObj)
     External (XKGN, MethodObj)
-    External (XKMK, MethodObj) // TEMP lock segment probe
     External (XMSR, MethodObj)
     External (XWAI, MethodObj)
+    External (XBIN, MethodObj)
+    External (XBPG, MethodObj)
+    External (XBRD, MethodObj)
+    External (XBWR, MethodObj)
+    External (XBFL, MethodObj)
+    External (XBFS, MethodObj)
+    External (XBFC, MethodObj)
+    External (XBEV, MethodObj)
+    External (XBPL, MethodObj)
     External (XRUN, MethodObj)
     External (XIMG, MethodObj)
     External (XCPY, MethodObj)
@@ -468,6 +480,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
 
     Method (SPUT, 1, NotSerialized)
     {
+        XCNS () // Queued task output goes first
         While (!(STAT & 0x20)) {}
         DATA = Arg0
     }
@@ -1317,6 +1330,11 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Local1 = MSTL
         If (Arg0 == KBVC || Arg0 == MSVC) { Local0 = KIRQ () }
         If (Arg0 == NIVC) { NRXP () }
+        If (Arg0 == DBVC)
+        {
+            XBPL ()
+            DKNT ()
+        }
         If (Arg0) { LREG (0xB0, Zero) }
         If (Local0) { KWAK () }
         // A partial PS/2 mouse packet cannot make a descriptor readable.
@@ -2009,6 +2027,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Name (TSOR, 832) // Syscall number + 1 of a restartable call a signal interrupted
     Name (TSKG, 944) // Shared kernel PML4 generation in this task's private root
     Name (TSSG, 952) // Backed pages in the sparse userspace stack
+    Name (TSDW, 920) // On DKWH: write barrier to wait for, or zero to restart
     Name (TSVP, 960) // Parent task suspended by vfork
     Name (TSGL, 968) // Thread group leader, zero in the leader itself
     Name (TSTN, 976) // Next thread in the group, starting at the leader
@@ -2984,6 +3003,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 Return (Zero)
             }
             If (Local0 == MSOP) { MSOP = Zero }
+            If (Local0 == FBBZ) { FBBZ = Zero }
             If (Local0 == FBOW)
             {
                 VBIX = 9
@@ -3391,6 +3411,8 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 }
                 Local6 += Local7
             }
+            // A deferred disk read restarts the whole call; leave the offset.
+            If (DKPD) { Return (Zero - 5) }
             If (!Local6) { Return (Local5) }
             If (Arg4 == Ones) { XSTQ (Local0 + 8, Local2 + Local6) }
             Return (Local6)
@@ -3667,18 +3689,26 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Local0 = Arg3
         If (Local0 > PGSZ) { Local0 = PGSZ }
         If (!URNG (Arg0, Arg2, Local0, Zero)) { Return (Zero - 14) } // EFAULT
+        // Serial output is queued and printed after the scheduler lock is
+        // released; the framebuffer console still draws here.
         Local1 = Zero
-        Local2 = Zero
         While (Local1 < Local0)
         {
-            If (!Local1 || !((Arg2 + Local1) & (PGSZ - One)))
+            Local2 = UPHY (Arg0, Arg2 + Local1, Zero)
+            If (!Local2) { Return (Zero - 14) } // EFAULT
+            Local3 = PGSZ - ((Arg2 + Local1) & (PGSZ - One))
+            If (Local3 > Local0 - Local1) { Local3 = Local0 - Local1 }
+            XCNQ (Local2, Local3)
+            If (FBAD && !FBOW)
             {
-                Local2 = UPHY (Arg0, Arg2 + Local1, Zero)
-                If (!Local2) { Return (Zero - 14) } // EFAULT
+                Local4 = Local2 + Local3
+                While (Local2 < Local4)
+                {
+                    FPUT (XBYT (Local2))
+                    Increment (Local2)
+                }
             }
-            PUTC (XBYT (Local2))
-            Increment (Local2)
-            Increment (Local1)
+            Local1 += Local3
         }
         Return (Local1)
     }
@@ -4647,7 +4677,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 }
                 Local4 = Local3
                 If (Local0 < Local4) { Local4 = Local0 }
-                XFBM (Arg1 + Local2 - Arg2,
+                XFBD (Arg1 + Local2 - Arg2,
                     Local1 + (Local2 & (PGSZ - One)), Local4 - Local2)
                 Local2 = Local4
             }
@@ -4658,7 +4688,26 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (One)
     }
 
-    // Decode a packed rectangle and copy it into the selected back buffer.
+    // Like UCPY into the scanout, but only queue the spans: XFBX copies them
+    // after the user pages are translated, with the scheduler lock dropped.
+    Method (FBUC, 4, NotSerialized)
+    {
+        If (!URNG (Arg0, Arg2, Arg3, Zero)) { Return (Zero) }
+        While (Arg3)
+        {
+            Local0 = UPHY (Arg0, Arg2, Zero)
+            If (!Local0) { Return (Zero) }
+            Local1 = PGSZ - (Arg2 & (PGSZ - One))
+            If (Local1 > Arg3) { Local1 = Arg3 }
+            XFBD (Arg1, Local0, Local1)
+            Arg1 += Local1
+            Arg2 += Local1
+            Arg3 -= Local1
+        }
+        Return (One)
+    }
+
+    // Decode a packed rectangle and queue its copy into the selected back buffer.
     Method (FBCR, 4, NotSerialized)
     {
         Local0 = Arg3 & 0xFFFF
@@ -4673,7 +4722,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Local5 = (Local2 - Local0) * 4
         If (Local5 == FBPT)
         {
-            If (!UCPY (Arg0, Arg1 + Local4, Arg2 + Local4, (Local3 - Local1) * FBPT))
+            If (!FBUC (Arg0, Arg1 + Local4, Arg2 + Local4, (Local3 - Local1) * FBPT))
             {
                 Return (Zero - 14)
             }
@@ -4685,6 +4734,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (Zero)
     }
 
+    Name (FBBZ, Zero) // Description whose present is copying unlocked
     Method (FBPR, 4, NotSerialized)
     {
         If (!FBCK) { FBFP () }
@@ -4722,12 +4772,28 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             While (Local4)
             {
                 Local5 = FBCR (Arg0, Local1, Local2, XVWD (Local3, Ones))
-                If (Local5) { Return (Local5) }
+                If (Local5)
+                {
+                    XFBX ()
+                    Return (Local5)
+                }
                 Local3 += 8
                 Decrement (Local4)
             }
         }
-        ElseIf (!UCPY (Arg0, Local1, Arg2, FBSZ)) { Return (Zero - 14) }
+        ElseIf (!FBUC (Arg0, Local1, Arg2, FBSZ))
+        {
+            XFBX ()
+            Return (Zero - 14)
+        }
+        // Copy the queued spans with the scheduler lock dropped. Only
+        // integers are live across it. A close of this description during
+        // the copy clears FBBZ, so a stale pointer never becomes the owner.
+        FBBZ = Arg1
+        XFBX ()
+        If (FBBZ != Arg1) { Return (Zero - 9) } // EBADF
+        FBBZ = Zero
+        If (FBOW && FBOW != Arg1) { Return (Zero - 16) } // EBUSY
 
         // The visible page already has this scanout offset.
         If (Arg3 == 3) { Return (Zero) }
@@ -5669,8 +5735,9 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // Kernel profile: per-syscall counts and cycles, page faults and the wait
     // for the scheduler lock after user code returns, dumped to serial every
     // ten seconds as microseconds (KPROF lines). Updated under the scheduler
-    // lock. Set KPRF to One to enable it.
-    Name (KPRF, One)
+    // lock. Set KPRF to One to enable it; the dump stalls every CPU while
+    // it writes to COM1, so leave it off for interactive use.
+    Name (KPRF, Zero)
     Name (KPSB, Buffer (512 * 16) {})
     Name (KPFN, Zero)
     Name (KPFC, Zero)
@@ -5722,9 +5789,6 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         SPNM (" spin_us=0x", XLKP (0x102) / CTMH)
         SPNM (" maxhold_us=0x", XLKP (0x103) / CTMH)
         SPNM (" cr3_us=0x", XLKP (0x104) / CTMH)
-        SPUT (0x0D)
-        SPUT (0x0A)
-        XLKP (5)
         SPUT (0x0D)
         SPUT (0x0A)
         Local1 = Zero
@@ -8004,6 +8068,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         ElseIf (Arg1 == One) { Local1 = SLHD }
         ElseIf (Arg1 == 2) { Local1 = PLHD }
         ElseIf (Arg1 == 3) { Local1 = SKWH }
+        ElseIf (Arg1 == 5) { Local1 = DKWH }
         Else { Local1 = FXHD }
         While (Local1)
         {
@@ -8015,6 +8080,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 ElseIf (Arg1 == One) { SLHD = Local2 }
                 ElseIf (Arg1 == 2) { PLHD = Local2 }
                 ElseIf (Arg1 == 3) { SKWH = Local2 }
+                ElseIf (Arg1 == 5) { DKWH = Local2 }
                 Else { FXHD = Local2 }
                 If (KRTL == Arg0) { KRTL = Local0 }
                 Return (One)
@@ -8030,6 +8096,14 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // handler restarts them; sleeps and polls always fail, as on Linux.
     Method (SGWK, 1, NotSerialized)
     {
+        // A disk wait already backed up over its syscall, so it restarts
+        // after the handler, as Linux restarts uninterruptible waits.
+        If (SGDQ (Arg0, 5))
+        {
+            XSTQ (Arg0 + TSDW, Zero)
+            SQAP (Arg0)
+            Return ()
+        }
         Local0 = XVWD (Arg0 + TSPR, Ones)
         Local1 = XVWD (Local0 + PRWT, Ones) == Arg0
         Local2 = One
@@ -8947,7 +9021,33 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (One)
     }
 
+    // read, pread64 and mmap without MAP_FIXED may defer disk reads: they
+    // have no side effects before the data is resident, so when EXRD
+    // reports a pending read the call parks and later runs again.
     Method (SYSC, 1, NotSerialized)
+    {
+        Local0 = XVWD (Arg0 + TSFR, Ones)
+        Local1 = XVWD (Local0 + 14 * 8, Ones)
+        Local2 = (Local1 == Zero || Local1 == 17)
+        If (Local1 == 9) { Local2 = !(XVWD (Local0 + 5 * 8, Ones) & 0x100010) }
+        If (!Local2) { Return (SYSD (Arg0)) }
+        DKAS = One
+        DKPD = Zero
+        Local3 = SYSD (Arg0)
+        DKAS = Zero
+        If (DKPD)
+        {
+            DKPD = Zero
+            If (Local3 == One)
+            {
+                DKPK (Arg0, Local0, Local1, Zero)
+                Return (Zero)
+            }
+        }
+        Return (Local3)
+    }
+
+    Method (SYSD, 1, NotSerialized)
     {
         Local0 = XVWD (Arg0 + TSFR, Ones)
         Local1 = XVWD (Local0 + 14 * 8, Ones) // RAX
@@ -9462,7 +9562,18 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                     {
                         EXVL = XVWD (Local5 + VNFS, Ones)
                         Local3 = Zero - 5
-                        If (EXSY ()) { Local3 = Zero }
+                        If (EXSY ())
+                        {
+                            // Return once the barrier is on the disk.
+                            Local6 = XBFS ()
+                            Local7 = XBFC (Local6)
+                            If (!Local7)
+                            {
+                                DKPK (Arg0, Local0, Local1, Local6)
+                                Return (Zero)
+                            }
+                            If (Local7 == One) { Local3 = Zero }
+                        }
                     }
                 }
             }
@@ -9471,6 +9582,12 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         {
             EXWA ()
             Local3 = Zero
+            Local6 = XBFS ()
+            If (Local6 && !XBFC (Local6))
+            {
+                DKPK (Arg0, Local0, Local1, Local6)
+                Return (Zero)
+            }
         }
         ElseIf (Local1 == 79) // getcwd
         {
@@ -9851,6 +9968,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
 
     Method (SSTP, 0, NotSerialized)
     {
+        DKNT ()
         SKNT ()
         Local0 = SQHD
         If (!Local0)
@@ -9887,9 +10005,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                     PREX (Local0, Zero, Zero)
                     Return (Zero)
                 }
-                XKMK ()
                 Local5 = SGDL (Local0, Local3)
-                XKMK ()
                 If (Local5)
                 {
                     PREX (Local0, Local5, One)
@@ -9909,7 +10025,6 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 If (XVWD (Local0 + TSGS, Ones)) { XMSR (0xC0000102, XVWD (Local0 + TSGS, Ones)) }
             }
             Increment (SACT)
-            XKMK ()
             XSUL ()
             Local6 = XTSC ()
             Local1 = XRUN (Local3, Local0 + TSFR, Local2, Local4, Local0 + TSFX)
@@ -9927,9 +10042,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 KPTH (Local0, 24, XTSC () - Local7)
                 KPTH (Local0, 8, Local7 - Local6)
             }
-            XKMK ()
             If (Local4) { PCAC (Local0, Local7 - Local6, Zero) }
-            XKMK ()
             Decrement (SACT)
             If (Local1 == UFEV && !Local4)
             {
@@ -9938,7 +10051,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 PUTS ("")
             }
             If (Local1 == PIVC || Local1 == KBVC || Local1 == MSVC || Local1 == RSVC ||
-                Local1 == NIVC)
+                Local1 == NIVC || Local1 == DBVC)
             {
                 TACK (Local1)
                 Continue
@@ -9947,9 +10060,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             {
                 // CR2 is stored just below the saved frame for this event.
                 Local6 = XTSC ()
-                XKMK ()
                 Local5 = UFLT (Local0, XVWD (XVWD (Local0 + TSFR, Ones) - 8, Ones))
-                XKMK ()
                 If (KPRF)
                 {
                     Increment (KPFN)
@@ -9974,22 +10085,17 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 }
                 Local7 = XVWD (XVWD (Local0 + TSFR, Ones) + 14 * 8, Ones) // RAX, before the frame can go away
                 Local6 = XTSC ()
-                XKMK ()
                 Local5 = SYSC (Local0)
-                XKMK ()
                 If (KPRF)
                 {
                     KPSY (Local7, XTSC () - Local6)
                     If (Local5 != 2) { KPTH (Local0, 16, XTSC () - Local6) }
                     KPDM ()
                 }
-                XKMK ()
                 Local7 = Local0
                 If (Local5 == 2) { Local7 = Zero } // The task exited.
                 PCAC (Local7, XTSC () - Local6, One)
-                XKMK ()
                 SKNT ()
-                XKMK ()
                 If (Local5 == 2) { Return (Zero) }
                 If (Local5)
                 {
@@ -10534,7 +10640,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             While (One)
             {
                 XSLK ()
-                Local1 = SACT || SQHD || KRHD || SLHD || PLHD || SKWH
+                Local1 = SACT || SQHD || KRHD || SLHD || PLHD || SKWH || DKWH
                 XSUL ()
                 If (!Local1) { Break }
                 XSTP ()
