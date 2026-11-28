@@ -29,6 +29,13 @@
     Name (VEPN, Zero) // Node whose pages [VEPL, VEPH) VENS is populating
     Name (VEPL, Zero)
     Name (VEPH, Zero)
+    // VENS scan state: the 2 MiB chunk whose leaf table VELT holds (Ones
+    // for none looked up yet), resident pages seen and reads deferred.
+    Name (VECK, Ones)
+    Name (VELT, Zero)
+    Name (VERS, Zero)
+    Name (VEDF, Zero)
+    Name (VEDM, 64) // BLK_READ_BUFS in boot.c: reads that can be pending at once
 
     // Reserve Arg0 contiguous chunks. Returns the window base, or zero.
     Method (VWNA, 1, NotSerialized)
@@ -411,12 +418,27 @@
         Local5 = EXVL
         EXVL = XLDQ (Arg0 + VNFS)
         Local6 = Zero
+        // A deferred read restarts the whole call, so the resident pages
+        // before it are scanned again on every restart: look each leaf table
+        // up once per 2 MiB, and flush the TLB once instead of page by page
+        // when many pages are resident.
+        VECK = Ones
+        VERS = Zero
+        VEDF = Zero
         While (Local1 < Local2)
         {
-            Local7 = XLDQ (Arg0 + VNDA) + Local1 * PGSZ
-            Local7 = VCPT (Local7)
-            If (Local7) { Local7 = XLDQ (Local7) & PRES }
-            If (Local7) { XINV (XLDQ (Arg0 + VNDA) + Local1 * PGSZ) }
+            If ((Local1 >> 9) != VECK)
+            {
+                VECK = Local1 >> 9
+                VELT = VCPT (XLDQ (Arg0 + VNDA) + (Local1 & ~511) * PGSZ)
+            }
+            Local7 = Zero
+            If (VELT) { Local7 = XLDQ (VELT + (Local1 & 511) * 8) & PRES }
+            If (Local7)
+            {
+                Increment (VERS)
+                If (VERS <= 32) { XINV (XLDQ (Arg0 + VNDA) + Local1 * PGSZ) }
+            }
             Else
             {
                 Local7 = Zero
@@ -439,13 +461,21 @@
                 }
                 If (!Local7) { Local6 = VPOP (Arg0, Local1, Zero) }
                 Else { Local6 = VPOP (Arg0, Local1, Local3) }
-                // A deferred read: queue the rest of the range too, so the
-                // restarted call finds all of it.
-                If (Local6 && DKPD) { Local6 = Zero }
+                VECK = Ones // VPOP may have created the leaf table
+                // A deferred read: queue more of the range, so the restarted
+                // call finds it, but only as many pages as the driver has
+                // read buffers; past that every read just defers again.
+                If (Local6 && DKPD)
+                {
+                    Local6 = Zero
+                    Increment (VEDF)
+                    If (VEDF >= VEDM) { Break }
+                }
                 If (Local6) { Break }
             }
             Increment (Local1)
         }
+        If (VERS > 32) { XFLS () }
         EXVL = Local5
         VEPN = Zero
         If (DKPD) { Return (Zero - 5) }

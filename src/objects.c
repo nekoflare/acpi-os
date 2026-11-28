@@ -167,8 +167,10 @@ void *aml_object_slot(aml_context *ctx)
 void aml_reset_allocations(aml_context *ctx, const void *mark)
 {
     while (ctx->allocations != mark) {
-        ctx->allocated -= ctx->allocations->size;
-        ctx->allocations = ctx->allocations->next;
+        allocation *entry = ctx->allocations;
+        ctx->allocated -= entry->size;
+        ctx->allocations = entry->next;
+        free(entry);
     }
 }
 

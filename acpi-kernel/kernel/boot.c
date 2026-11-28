@@ -128,6 +128,12 @@ static volatile uint64_t secondary_cpus_online;
 // few seconds. Here whichever waiter is running takes the lock, as Linux
 // does in guests without paravirtual spinlocks (virt_spin_lock).
 static uint32_t scheduler_locked;
+/* Diagnostic snapshot for a scheduler-lock stall. The fields are published
+   before the lock becomes visible as held and cleared just before release. */
+static volatile uint32_t scheduler_owner_cpu = UINT32_MAX;
+static volatile uint64_t scheduler_owner_site;
+static volatile uint64_t scheduler_owner_since;
+static uint64_t scheduler_diag_next_tsc;
 // Bumped under the lock whenever a kernel mapping is removed or replaced.
 // Each CPU flushes its TLB on acquire only when this has moved since it
 // last flushed, instead of on every acquire.
@@ -161,6 +167,70 @@ static uint64_t lock_profile[5];
 static uint64_t lock_held_since;
 static uint64_t lock_spin_total;
 
+static uint32_t console_busy;
+static void console_out(uint8_t byte);
+static inline uint64_t profile_tsc(void);
+
+static void scheduler_diag_hex(uint64_t value)
+{
+    static const char digits[] = "0123456789abcdef";
+    for (int shift = 60; shift >= 0; shift -= 4)
+        console_out((uint8_t)digits[(value >> shift) & 15]);
+}
+
+/* Called from the spin loop, so this must never wait for the serial port or
+   for another diagnostic writer. The regular console drainer shares this
+   flag; if it is busy, a later waiter can still report the stall. */
+/* Set to 1 to print SCHEDLOCK lines for lock waits over 10^9 cycles. */
+#define SCHEDULER_STALL_REPORTS 0
+
+static void scheduler_report_stall(uint64_t wait_cycles, uint64_t site)
+{
+    if (!SCHEDULER_STALL_REPORTS)
+        return;
+    /* Wait for a sustained stall before adding serial I/O to the contention. */
+    if (wait_cycles < 1000000000)
+        return;
+    if (__atomic_exchange_n(&console_busy, 1, __ATOMIC_ACQUIRE))
+        return;
+    uint64_t now = profile_tsc();
+    uint64_t next = __atomic_load_n(&scheduler_diag_next_tsc, __ATOMIC_RELAXED);
+    if (now < next ||
+        !__atomic_compare_exchange_n(&scheduler_diag_next_tsc, &next,
+                                     now + 2000000000, 0,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&console_busy, 0, __ATOMIC_RELEASE);
+        return;
+    }
+
+    struct acpi_cpu_local *local = current_cpu();
+    uint64_t waiter = local ? local->index : UINT32_MAX;
+    uint32_t owner = __atomic_load_n(&scheduler_owner_cpu, __ATOMIC_ACQUIRE);
+    uint64_t owner_site = __atomic_load_n(&scheduler_owner_site, __ATOMIC_RELAXED);
+    uint64_t owner_since = __atomic_load_n(&scheduler_owner_since, __ATOMIC_RELAXED);
+    const char prefix[] = "SCHEDLOCK waiter=0x";
+    for (unsigned i = 0; i < sizeof(prefix) - 1; ++i) console_out(prefix[i]);
+    scheduler_diag_hex(waiter);
+    const char owner_text[] = " owner=0x";
+    for (unsigned i = 0; i < sizeof(owner_text) - 1; ++i) console_out(owner_text[i]);
+    scheduler_diag_hex(owner);
+    const char site_text[] = " site=0x";
+    for (unsigned i = 0; i < sizeof(site_text) - 1; ++i) console_out(site_text[i]);
+    scheduler_diag_hex(owner_site);
+    const char waiter_site_text[] = " waiter_site=0x";
+    for (unsigned i = 0; i < sizeof(waiter_site_text) - 1; ++i) console_out(waiter_site_text[i]);
+    scheduler_diag_hex(site);
+    const char wait_text[] = " wait_tsc=0x";
+    for (unsigned i = 0; i < sizeof(wait_text) - 1; ++i) console_out(wait_text[i]);
+    scheduler_diag_hex(wait_cycles);
+    const char held_text[] = " held_tsc=0x";
+    for (unsigned i = 0; i < sizeof(held_text) - 1; ++i) console_out(held_text[i]);
+    scheduler_diag_hex(now - owner_since);
+    console_out('\r');
+    console_out('\n');
+    __atomic_store_n(&console_busy, 0, __ATOMIC_RELEASE);
+}
+
 static inline uint64_t profile_tsc(void)
 {
     uint32_t lo, hi;
@@ -168,18 +238,30 @@ static inline uint64_t profile_tsc(void)
     return ((uint64_t)hi << 32) | lo;
 }
 
-static void scheduler_acquire(void)
+static void scheduler_acquire(uint64_t site)
 {
     uint64_t start = profile_tsc();
-    while (__atomic_exchange_n(&scheduler_locked, 1, __ATOMIC_ACQUIRE))
-        while (__atomic_load_n(&scheduler_locked, __ATOMIC_RELAXED))
+    uint32_t spin_checks = 0;
+    while (__atomic_exchange_n(&scheduler_locked, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&scheduler_locked, __ATOMIC_RELAXED)) {
             __asm__ volatile("pause" ::: "memory");
+            /* Keep timestamp reads out of the hot pause loop. */
+            if (++spin_checks == 4096) {
+                spin_checks = 0;
+                scheduler_report_stall(profile_tsc() - start, site);
+            }
+        }
+    }
     uint64_t got = profile_tsc();
+    struct acpi_cpu_local *local = current_cpu();
+    __atomic_store_n(&scheduler_owner_site, site, __ATOMIC_RELAXED);
+    __atomic_store_n(&scheduler_owner_since, got, __ATOMIC_RELAXED);
+    __atomic_store_n(&scheduler_owner_cpu, local ? local->index : UINT32_MAX,
+                     __ATOMIC_RELEASE);
     __atomic_fetch_add(&lock_spin_total, got - start, __ATOMIC_RELAXED);
 
     // Other CPUs can recycle kernel mappings while this CPU is unlocked.
     // Task stacks and native task arguments remain mapped while in use.
-    struct acpi_cpu_local *local = current_cpu();
     uint64_t *seen = &cpu_mapping_generation[local ? local->index : 0];
     if (*seen != kernel_mapping_generation) {
         uint64_t root;
@@ -197,6 +279,7 @@ static void scheduler_release(void)
     lock_profile[0] += held;
     if (held > lock_profile[3])
         lock_profile[3] = held;
+    __atomic_store_n(&scheduler_owner_cpu, UINT32_MAX, __ATOMIC_RELEASE);
     __atomic_store_n(&scheduler_locked, 0, __ATOMIC_RELEASE);
 }
 
@@ -210,7 +293,6 @@ static void scheduler_release(void)
 static uint8_t console_ring[CONSOLE_RING];
 static uint64_t console_head; // advanced by producers under the scheduler lock
 static uint64_t console_tail; // advanced by the console_busy holder
-static uint32_t console_busy;
 
 static bool blk_poll_try(void);
 
@@ -316,17 +398,54 @@ uint64_t acpi_scheduler_unlock(void)
 
 uint64_t acpi_scheduler_lock(void)
 {
-    scheduler_acquire();
+    scheduler_acquire((uint64_t)__builtin_return_address(0));
     return 0;
 }
 
 
+static uint32_t aml_error_reports;
+
+static void fault_serial_write(const char *message);
+static void fault_serial_hex(const char *label, uint64_t value);
+static uint32_t read_local_apic(uint32_t offset);
+static void write_local_apic(uint32_t offset, uint32_t value);
+
+/* An aborted step skips the rest of SSTP, including the EOI for the
+   interrupt it was handling. Report it, and acknowledge whatever is still
+   in service so this CPU keeps receiving its timer. */
+static void aml_step_failed(int32_t status)
+{
+    struct acpi_cpu_local *local = current_cpu();
+    uint32_t cpu = local ? local->index : 0;
+    uint32_t isr = 0;
+    for (uint32_t i = 0; i < 8; ++i)
+        isr |= read_local_apic(0x100 + i * 0x10);
+    if (aml_error_reports < 64) {
+        ++aml_error_reports;
+        console_drain(CONSOLE_RING);
+        fault_serial_hex("AMLERR SSTP status=0x", (uint64_t)(uint32_t)status);
+        fault_serial_hex(" cpu=0x", cpu);
+        fault_serial_hex(" isr_any=0x", isr);
+        fault_serial_write("\r\n");
+    }
+    for (uint32_t i = 0; i < 8 && isr; ++i) {
+        isr = 0;
+        for (uint32_t j = 0; j < 8; ++j)
+            isr |= read_local_apic(0x100 + j * 0x10);
+        if (isr)
+            write_local_apic(0xB0, 0);
+    }
+}
+
 uint64_t acpi_schedule_step(void)
 {
     uint64_t result = 0;
-    scheduler_acquire();
-    if (kernel_context)
-        (void)aml_SSTP(kernel_context, &result);
+    scheduler_acquire((uint64_t)__builtin_return_address(0));
+    if (kernel_context) {
+        int32_t status = aml_SSTP(kernel_context, &result);
+        if (status)
+            aml_step_failed(status);
+    }
     scheduler_release();
     console_drain_unlocked();
     blk_poll_try();
@@ -551,6 +670,13 @@ static void make_tss_descriptor(struct acpi_cpu_local *local)
     *(uint64_t *)(local->gdtr + 2) = (uintptr_t)local->gdt;
     *(uint16_t *)local->idtr = ACPI_IDT_BYTES - 1;
     *(uint64_t *)(local->idtr + 2) = (uintptr_t)local->idt;
+}
+
+static uint32_t read_local_apic(uint32_t offset)
+{
+    if (scheduler_x2apic)
+        return (uint32_t)read_msr(0x800 + (offset >> 4));
+    return *(volatile uint32_t *)(scheduler_lapic_virtual + offset);
 }
 
 static void write_local_apic(uint32_t offset, uint32_t value)
@@ -882,7 +1008,7 @@ uint64_t acpi_framebuffer_flush(void)
         framebuffer_transfer(fb_spans[cpu][i].destination, fb_spans[cpu][i].source,
                              fb_spans[cpu][i].bytes);
     if (unlock)
-        scheduler_acquire();
+        scheduler_acquire((uint64_t)__builtin_return_address(0));
     fb_span_count[cpu] = 0;
     fb_span_bytes[cpu] = 0;
     return 0;
@@ -1438,6 +1564,7 @@ static struct {
     uint64_t barrier_queued, barrier_done;
     uint32_t writes_since_barrier;
     uint32_t nbuf, nread, wfree_top;
+    uint32_t reads_unsignaled; // completed reads not yet announced by blk_events
     uint32_t wfree[BLK_POOL];
     struct blk_buf buf[BLK_POOL];
 } blk;
@@ -1575,6 +1702,9 @@ static void blk_complete(unsigned slot, bool ok)
             b->error = !ok;
             b->stamp = profile_tsc();
         }
+        // blk_poll_locked announces reads in batches; see blk_signal_reads.
+        blk.reads_unsignaled++;
+        return;
     } else {
         if (!ok)
             blk.write_error = 1;
@@ -1612,6 +1742,26 @@ static void blk_fail_all(void)
         }
     }
     blk.barrier_done = blk.barrier_queued;
+    blk.reads_unsignaled = 0;
+    __atomic_store_n(&blk_events, 1, __ATOMIC_RELEASE);
+}
+
+/* A syscall that deferred reads restarts from the start of its range, and a
+   large mmap or read queues up to BLK_READ_BUFS pages at a time. Waking it on
+   every completion made it rescan the whole range under the scheduler lock
+   once per page: a 150 MB file mapping took minutes and starved every CPU.
+   So completed reads wake waiters only once no read is queued or in flight,
+   or once half the read buffers are waiting to be claimed. */
+static void blk_signal_reads(void)
+{
+    if (!blk.reads_unsignaled)
+        return;
+    bool pending = blk.reads_inflight != 0;
+    for (uint32_t i = 0; i < blk.nread && !pending; i++)
+        pending = blk.buf[i].state == BLK_QUEUED;
+    if (pending && blk.reads_unsignaled < BLK_READ_BUFS / 2)
+        return;
+    blk.reads_unsignaled = 0;
     __atomic_store_n(&blk_events, 1, __ATOMIC_RELEASE);
 }
 
@@ -1638,6 +1788,7 @@ static bool blk_poll_locked(void)
             (void)isr;
         }
         blk_kick();
+        blk_signal_reads();
     } else if (blk.inflight) {
         uint64_t now = profile_tsc();
         for (unsigned i = 0; i < blk.slots; i++)

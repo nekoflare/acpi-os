@@ -59,6 +59,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     External (XCR3, MethodObj)
     External (XCLR, MethodObj)
     External (XINV, MethodObj)
+    External (XFLS, MethodObj)
     External (XTLB, MethodObj)
 
     OperationRegion (COM1, SystemIO, 0x3F8, 8)
@@ -5717,10 +5718,12 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (Zero)
     }
 
-    // Fork and exec run under the scheduler lock. Log stalls of 50 ms or
-    // more, using the same monotonic clock as Xvfb.
+    // Fork and exec run under the scheduler lock. With PLTE One, log stalls
+    // of 50 ms or more, using the same monotonic clock as Xvfb.
+    Name (PLTE, Zero)
     Method (PLAT, 3, NotSerialized)
     {
+        If (!PLTE) { Return (Zero) }
         Local0 = MNOW ()
         If (!Arg2 || Local0 - Arg2 < 50000000) { Return (Zero) }
         SPNM ("AMLPROC syscall=0x", Arg1)
@@ -5732,11 +5735,11 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (Zero)
     }
 
-    // Kernel profile: per-syscall counts and cycles, page faults and the wait
-    // for the scheduler lock after user code returns, dumped to serial every
-    // ten seconds as microseconds (KPROF lines). Updated under the scheduler
-    // lock. Set KPRF to One to enable it; the dump stalls every CPU while
-    // it writes to COM1, so leave it off for interactive use.
+    // Diagnostic syscall profile: aggregate cycles while handling each syscall
+    // under the scheduler lock, plus page faults and lock wait after user code.
+    // KPDM prints only the eight most expensive syscall numbers per interval.
+    // Set KPRF to One to enable it; the dump stalls every CPU while it writes
+    // to COM1, so leave it off for interactive use.
     Name (KPRF, Zero)
     Name (KPSB, Buffer (512 * 16) {})
     Name (KPFN, Zero)
@@ -5792,19 +5795,39 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         SPUT (0x0D)
         SPUT (0x0A)
         Local1 = Zero
+        While (Local1 < 8)
+        {
+            Local2 = Zero // Scan for the largest accumulated syscall cost.
+            Local3 = Zero
+            Local4 = Zero
+            While (Local2 < 512)
+            {
+                Local5 = XADR (KPSB) + Local2 * 16
+                Local6 = XVWD (Local5 + 8, Ones)
+                If (Local6 > Local3)
+                {
+                    Local3 = Local6
+                    Local4 = Local2
+                }
+                Increment (Local2)
+            }
+            If (!Local3) { Break }
+            Local5 = XADR (KPSB) + Local4 * 16
+            SPNM ("KPROF sys=0x", Local4)
+            SPNM (" n=0x", XVWD (Local5, Ones))
+            SPNM (" us=0x", Local3 / CTMH)
+            SPUT (0x0D)
+            SPUT (0x0A)
+            XSTQ (Local5, Zero)
+            XSTQ (Local5 + 8, Zero)
+            Increment (Local1)
+        }
+        Local1 = Zero
         While (Local1 < 512)
         {
             Local2 = XADR (KPSB) + Local1 * 16
-            If (XVWD (Local2, Ones))
-            {
-                SPNM ("KPROF sys=0x", Local1)
-                SPNM (" n=0x", XVWD (Local2, Ones))
-                SPNM (" us=0x", XVWD (Local2 + 8, Ones) / CTMH)
-                SPUT (0x0D)
-                SPUT (0x0A)
-                XSTQ (Local2, Zero)
-                XSTQ (Local2 + 8, Zero)
-            }
+            XSTQ (Local2, Zero)
+            XSTQ (Local2 + 8, Zero)
             Increment (Local1)
         }
         Local1 = Zero
@@ -5812,7 +5835,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         {
             Local2 = XADR (KPTT) + Local1 * 32
             Local3 = XVWD (Local2 + 8, Ones) + XVWD (Local2 + 16, Ones) + XVWD (Local2 + 24, Ones)
-            If (Local3 / CTMH > 100000)
+            If (Local3 / CTMH > 1000000)
             {
                 SPNM ("KPROF tid=0x", XVWD (Local2, Ones))
                 SPNM (" user=0x", XVWD (Local2 + 8, Ones) / CTMH)

@@ -22,6 +22,8 @@ XCAS cmpxchg     u64
 XTSC asm 0 "rdtsc; shlq $$32, %rdx; orq %rdx, %rax" "={rax},~{rdx}"
 XTRG asm 1 "ltr ${0:w}" "r,~{memory}"
 XINV asm 1 "invlpg ($0)" "r,~{memory}"
+# Drop this CPU's non-global TLB entries (reload CR3).
+XFLS asm 0 "movq %cr3, %rax; movq %rax, %cr3" "={rax},~{memory}"
 
 # Physical memory, paging, and devices.
 XMEM call 2 acpi_read_memory

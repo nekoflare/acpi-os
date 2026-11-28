@@ -1,0 +1,240 @@
+ASL kernel bootedoot0002 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x3,0x0)
+ASL GDT loadedng Boot0002 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x3,0x0)
+ASL IDT loaded with 256 gates
+SMP CPUs online=0x0000000000000006
+ASL breakpoint handler
+R15=0x00000000000161c5
+R14=0xffffffff80278710
+R13=0xffffffff80088270
+R12=0x0000000000000004
+R11=0x0000000000000001
+R10=0xffff8000bbf9bda8
+R9=0x0000000000000000
+R8=0x0000000000000008
+RDI=0xffffffff80278710
+RSI=0x0000000000000005
+RBP=0x00000000bfe43014
+RBX=0xffff8000bbf9bf70
+RDX=0x0000000000000008
+RCX=0x000000007fffffff
+RAX=0x000000007fffffff
+RIP=0xffffffff8008088f
+CS=0x0000000000000008
+RFLAGS=0x0000000000000046
+RSP=0xffff8000bbf9be98
+SS=0x0000000000000010
+ASL resumed after int3
+Limine memory map
+Memory base=0x0000000000000000 length=0x0000000000001000 type=Usable
+Memory base=0x0000000000001000 length=0x0000000000001000 type=Bootloader Reclaimable
+Memory base=0x0000000000002000 length=0x0000000000085000 type=Usable
+Memory base=0x0000000000087000 length=0x0000000000001000 type=Bootloader Reclaimable
+Memory base=0x0000000000088000 length=0x0000000000018000 type=Usable
+Memory base=0x0000000000100000 length=0x0000000000700000 type=Usable
+Memory base=0x0000000000800000 length=0x0000000000008000 type=ACPI NVS
+Memory base=0x0000000000808000 length=0x0000000000003000 type=Usable
+Memory base=0x000000000080b000 length=0x0000000000001000 type=ACPI NVS
+Memory base=0x000000000080c000 length=0x0000000000006000 type=Usable
+Memory base=0x0000000000812000 length=0x0000000000001000 type=Reserved Mapped
+Memory base=0x0000000000813000 length=0x0000000000001000 type=Usable
+Memory base=0x0000000000814000 length=0x00000000000ec000 type=ACPI NVS
+Memory base=0x0000000000900000 length=0x0000000000e80000 type=Bootloader Reclaimable
+Memory base=0x0000000001780000 length=0x00000000b80ac000 type=Usable
+Memory base=0x00000000b982c000 length=0x0000000000068000 type=Bootloader Reclaimable
+Memory base=0x00000000b9894000 length=0x0000000000479000 type=Executable and Modules
+Memory base=0x00000000b9d0d000 length=0x0000000000091000 type=Bootloader Reclaimable
+Memory base=0x00000000b9d9e000 length=0x0000000002100000 type=Usable
+Memory base=0x00000000bbe9e000 length=0x00000000000ff000 type=Bootloader Reclaimable
+Memory base=0x00000000bbf9d000 length=0x0000000001ef5000 type=Usable
+Memory base=0x00000000bde92000 length=0x0000000000cad000 type=Bootloader Reclaimable
+Memory base=0x00000000beb3f000 length=0x00000000000c1000 type=Reserved Mapped
+Memory base=0x00000000bec00000 length=0x0000000000fb2000 type=Bootloader Reclaimable
+Memory base=0x00000000bfbb2000 length=0x0000000000200000 type=Reserved Mapped
+Memory base=0x00000000bfdb2000 length=0x0000000000080000 type=Reserved
+Memory base=0x00000000bfe32000 length=0x0000000000012000 type=ACPI Reclaimable
+Memory base=0x00000000bfe44000 length=0x0000000000080000 type=ACPI NVS
+Memory base=0x00000000bfec4000 length=0x0000000000008000 type=Bootloader Reclaimable
+Memory base=0x00000000bfecc000 length=0x0000000000084000 type=Reserved Mapped
+Memory base=0x00000000bff50000 length=0x00000000000b0000 type=ACPI NVS
+Memory base=0x00000000c0000000 length=0x00000000007e9000 type=Framebuffer
+Memory base=0x00000000feffc000 length=0x0000000000004000 type=Reserved
+Memory base=0x0000000100000000 length=0x0000000140000000 type=Usable
+Memory base=0x000000fd00000000 length=0x0000000300000000 type=Reserved
+ASL page 1 physical=0x0000000000002000
+ASL page 2 physical=0x0000000000003000
+ASL page allocator ready
+ASL virtual page mapper ready
+ASL virtual range allocator ready
+ACPI table RSDP address=0x00000000bfe43014 size=0x0000000000000024 revision=0x0000000000000002 OEM ID=BOCHS 
+ACPI table XSDT address=0x00000000bfe420e8 size=0x000000000000004c revision=0x0000000000000001 checksum=0x00000000000000b5 OEM ID=BOCHS  OEM table ID=BXPC     OEM revision=0x0000000000000001 creator ID=     creator revision=0x0000000001000013
+ACPI table FACP address=0x00000000bfe3e000 size=0x0000000000000074 revision=0x0000000000000001 checksum=0x00000000000000e2 OEM ID=BOCHS  OEM table ID=BXPC     OEM revision=0x0000000000000001 creator ID=BXPC creator revision=0x0000000000000001
+ACPI table FACS address=0x00000000bfea2000 size=0x0000000000000040 version=0x0000000000000000
+ACPI table DSDT address=0x00000000bfe3f000 size=0x000000000000234f revision=0x0000000000000001 checksum=0x00000000000000cd OEM ID=BOCHS  OEM table ID=BXPC     OEM revision=0x0000000000000001 creator ID=BXPC creator revision=0x0000000000000001
+ACPI table APIC address=0x00000000bfe3d000 size=0x00000000000000a0 revision=0x0000000000000003 checksum=0x0000000000000015 OEM ID=BOCHS  OEM table ID=BXPC     OEM revision=0x0000000000000001 creator ID=BXPC creator revision=0x0000000000000001
+ACPI table HPET address=0x00000000bfe3c000 size=0x0000000000000038 revision=0x0000000000000001 checksum=0x00000000000000b4 OEM ID=BOCHS  OEM table ID=BXPC     OEM revision=0x0000000000000001 creator ID=BXPC creator revision=0x0000000000000001
+ACPI table WAET address=0x00000000bfe3b000 size=0x0000000000000028 revision=0x0000000000000001 checksum=0x0000000000000039 OEM ID=BOCHS  OEM table ID=BXPC     OEM revision=0x0000000000000001 creator ID=BXPC creator revision=0x0000000000000001
+ACPI table BGRT address=0x00000000bfe3a000 size=0x0000000000000038 revision=0x0000000000000001 checksum=0x00000000000000ee OEM ID=INTEL  OEM table ID=EDK2     OEM revision=0x0000000000000002 creator ID=     creator revision=0x0000000001000013
+LAPIC ID=0x0000000000000000 ACPI UID=0x0000000000000000 flags=0x0000000000000001
+LAPIC ID=0x0000000000000001 ACPI UID=0x0000000000000001 flags=0x0000000000000001
+LAPIC ID=0x0000000000000002 ACPI UID=0x0000000000000002 flags=0x0000000000000001
+LAPIC ID=0x0000000000000003 ACPI UID=0x0000000000000003 flags=0x0000000000000001
+LAPIC ID=0x0000000000000004 ACPI UID=0x0000000000000004 flags=0x0000000000000001
+LAPIC ID=0x0000000000000005 ACPI UID=0x0000000000000005 flags=0x0000000000000001
+IOAPIC ID=0x0000000000000000 address=0x00000000fec00000 GSI base=0x0000000000000000
+LAPIC address=0x00000000fee00000
+PIT routed through IOAPIC GSI=0x0000000000000002
+LAPIC timer calibrated ticks per PIT period=0x00000000000988e5
+LAPIC periodic timer delivered 3 interrupts
+PS/2 keyboard IRQ ready
+PS/2 mouse IRQ ready
+LAPIC tick counter reached 100
+virtio-net MAC=52:54:00:12:34:56 rxq=0x0000000000000100 txq=0x0000000000000100 MSI-X vector=0x0000000000000027
+virtio-net ARP round trip TSC=0x0000000000036cbc
+virtio-net gateway 10.0.2.2 is 52:55:0a:00:02:02
+virtio-net ping 10.0.2.3 seq=1 time=88 us
+virtio-net ping 10.0.2.2 seq=2 time=34 us
+virtio-net answered an echo request and a closed UDP port
+virtio-net reassembled out-of-order fragments
+virtio-net UDP to 10.0.2.2:9 got port unreachable
+fstab: mounted ext4 GPT partition 0000000000000002
+SMP tasks ran simultaneously on multiple CPUs
+nosys: xorg-probe pid=1 nr=12 err=38
+AMLPROC syscall=0x000000000000003b pid=0x0000000000000002 end_us=0x000000000009542c lock_us=0x000000000001c971
+nosys: Xvfb pid=2 nr=12 err=38
+nosys: Xvfb pid=2 nr=121 err=38
+(II) AMLDRAG framebuffer=1920x1080 stride=7680 page_flip=1 shadow_pages=2
+(II) Guest framebuffer scanout initialized
+Upstream X.Org accepted an X11 client
+nosys: Xvfb pid=2 nr=48 err=38
+AMLPROC syscall=0x000000000000003b pid=0x0000000000000003 end_us=0x00000000000b191b lock_us=0x000000000000eb28
+nosys: picom pid=3 nr=12 err=38
+nosys: picom pid=3 nr=32 err=38
+AMLDRAG wallpaper=/usr/share/wallpapers/serval_wp.jpg launch_t_us=731594
+nosys: xwallpaper pid=5 nr=12 err=38
+xorg-probe exited status=0x0000000000000000
+nosys: dwm pid=6 nr=12 err=38
+AMLPROC syscall=0x000000000000003b pid=0x0000000000000007 end_us=0x00000000000d3b88 lock_us=0x000000000000cff3
+nosys: conky pid=7 nr=12 err=38
+warning: no locale support
+[2026-11-28 13:39:44.378] [info ] [src/system-details.cc:177] 'dwm' X11 session running
+nosys: conky pid=7 nr=294 err=38
+nosys: conky pid=7 nr=253 err=38
+nosys: sh pid=9 nr=72 sub=0x0 err=38
+sh: redirection error: cannot duplicate fd: Operation not implemented (ENOSYS)
+nosys: picom pid=4 nr=294 err=38
+sh: line 1: /dev/null: Operation not implemented (ENOSYS)
+nosys: picom pid=4 nr=112 err=38
+[2026-11-28 13:39:44.424] [info ] [src/output/output-setting.cc:379] using X11 output as implicit default for your system due to your current session
+
+Fontconfig error: No writable cache directories
+        /var/cache/fontconfig
+[2026-11-28 13:39:44.452] [info ] [src/output/x11.cc:815] window type - override
+[2026-11-28 13:39:44.455] [info ] [src/output/x11.cc:1020] drawing to created window 0xa00001
+[2026-11-28 13:39:44.461] [info ] [src/output/display-x11.cc:230] drawing to double buffer
+nosys: xwallpaper pid=5 nr=48 err=38
+
+Fontconfig error: No writable cache directories
+        /var/cache/fontconfig
+(II) AMLDRAG t_us=1847759 interval_us=1222851 rect=74 full=1 rows=0 front=74 bytes=27538744 present_total_us=39049 present_max_us=13437 damage_extent_pixels=11358782 shadow_bytes=27538744 prepare_total_us=8486 prepare_max_us=4116 submit_total_us=21689 submit_max_us=11352 finish_total_us=8874 finish_max_us=5911 mouse_packets=246 motion_packets=244 mouse_budget_hits=0 motion_frames=65 latest_motion_to_present_max_us=11782
+nosys: dwm pid=10 nr=112 err=38
+nosys: st pid=10 nr=12 err=38
+
+Fontconfig error: No writable cache directories
+        /var/cache/fontconfig
+(II) AMLDRAG t_us=3371027 interval_us=1523268 rect=55 full=0 rows=0 front=55 bytes=16407440 present_total_us=15228 present_max_us=4869 damage_extent_pixels=8280883 shadow_bytes=16407440 prepare_total_us=5901 prepare_max_us=2673 submit_total_us=7691 submit_max_us=3821 finish_total_us=1636 finish_max_us=1000 mouse_packets=145 motion_packets=145 mouse_budget_hits=0 motion_frames=48 latest_motion_to_present_max_us=34338
+(II) AMLDRAG t_us=4372308 interval_us=1001281 rect=21 full=0 rows=0 front=21 bytes=172160 present_total_us=52695 present_max_us=3541 damage_extent_pixels=38199347 shadow_bytes=172160 prepare_total_us=51967 prepare_max_us=3507 submit_total_us=699 submit_max_us=283 finish_total_us=29 finish_max_us=23 mouse_packets=0 motion_packets=0 mouse_budget_hits=0 motion_frames=0 latest_motion_to_present_max_us=0
+nosys: firefox-esr pid=12 nr=12 err=38
+nosys: firefox-esr pid=12 nr=187 err=38
+(II) AMLDRAG t_us=5497683 interval_us=1125375 rect=7 full=0 rows=0 front=7 bytes=194788 present_total_us=12219 present_max_us=3418 damage_extent_pixels=8179187 shadow_bytes=194788 prepare_total_us=11565 prepare_max_us=3389 submit_total_us=642 submit_max_us=314 finish_total_us=12 finish_max_us=6 mouse_packets=0 motion_packets=0 mouse_budget_hits=0 motion_frames=0 latest_motion_to_present_max_us=0
+nosys: crashhelper pid=18 nr=12 err=38
+nosys: crashhelper pid=18 nr=112 err=38
+nosys: firefox-esr pid=12 nr=118 err=38
+nosys: firefox-esr pid=12 nr=203 err=38
+nosys: glxtest pid=25 nr=12 err=38
+nosys: glxtest pid=25 nr=203 err=38
+nosys: glxtest pid=25 nr=29 err=38
+nosys: firefox-esr pid=12 nr=140 err=38
+nosys: firefox-esr pid=12 nr=41 sub=0x1000000003 err=97
+nosys: firefox-esr pid=12 nr=54 sub=0x600000001 err=92
+nosys: firefox-esr pid=12 nr=72 sub=0x409 err=22
+nosys: firefox-esr pid=12 nr=93 err=38
+AMLPROC syscall=0x0000000000000039 pid=0x000000000000000c end_us=0x00000000006631f2 lock_us=0x000000000000ee5e
+(II) AMLDRAG t_us=6914016 interval_us=1416333 rect=4 full=0 rows=0 front=4 bytes=1409920 present_total_us=6085 present_max_us=5020 damage_extent_pixels=2222502 shadow_bytes=1409920 prepare_total_us=4601 prepare_max_us=4183 submit_total_us=1380 submit_max_us=772 finish_total_us=104 finish_max_us=65 mouse_packets=0 motion_packets=0 mouse_budget_hits=0 motion_frames=0 latest_motion_to_present_max_us=0
+nosys: firefox-esr pid=12 nr=41 sub=0xa00000001 err=97
+nosys: firefox-esr pid=12 nr=143 err=38
+nosys: firefox-esr pid=12 nr=29 err=38
+nosys: firefox-esr pid=12 nr=294 err=38
+nosys: firefox-esr pid=12 nr=253 err=38
+nosys: firefox-esr pid=107 nr=239 err=38
+(II) AMLDRAG t_us=7917627 interval_us=1003611 rect=47 full=0 rows=0 front=47 bytes=25286480 present_total_us=41812 present_max_us=5800 damage_extent_pixels=15553309 shadow_bytes=25286480 prepare_total_us=23818 prepare_max_us=5406 submit_total_us=13496 submit_max_us=3461 finish_total_us=4498 finish_max_us=2269 mouse_packets=30 motion_packets=30 mouse_budget_hits=0 motion_frames=14 latest_motion_to_present_max_us=991
+AMLPROC syscall=0x0000000000000039 pid=0x0000000000000053 end_us=0x00000000008baa2f lock_us=0x00000000000303d1
+WDOG hb sys/s=0x0000000000094b35 disp/s=0x0000000000095c8d mnow=0x0000000221bb8ae6 tick=0x0000000000001d0e sidl=0x0000000000000000 sact=0x0000000000000005
+(II) AMLDRAG t_us=9159613 interval_us=1241986 rect=250 full=0 rows=0 front=250 bytes=7215036 present_total_us=37883 present_max_us=2983 damage_extent_pixels=15379149 shadow_bytes=7215036 prepare_total_us=23946 prepare_max_us=1938 submit_total_us=13202 submit_max_us=2428 finish_total_us=735 finish_max_us=382 mouse_packets=303 motion_packets=299 mouse_budget_hits=0 motion_frames=191 latest_motion_to_present_max_us=286
+AMLPROC syscall=0x0000000000000039 pid=0x0000000000000053 end_us=0x00000000008e2e6b lock_us=0x000000000001fc40
+SCHEDLOCK waiter=0x0000000000000000 owner=0x0000000000000004 site=0xffffffff8007ae3e waiter_site=0xffffffff8007ae3e wait_tsc=0x000000003b9bf994 held_tsc=0x000000003b9b1370
+AMLPROC syscall=0x0000000000000039 pid=0x0000000000000053 end_us=0x0000000000931ae9 lock_us=0x000000000004dca8
+SCHEDLOCK waiter=0x0000000000000004 owner=0x0000000000000000 site=0xffffffff8007ae3e waiter_site=0xffffffff8007ae3e wait_tsc=0x000000003b9d8014 held_tsc=0x000000003b9a07a8
+SCHEDLOCK waiter=0x0000000000000003 owner=0x0000000000000000 site=0xffffffff8007ae3e waiter_site=0xffffffff8007ae3e wait_tsc=0x00000000b2d3255c held_tsc=0x00000000b2cfb924
+AMLPROC syscall=0x0000000000000039 pid=0x0000000000000053 end_us=0x0000000000a3e38d lock_us=0x00000000000c41e1
+KPROF wall_us=0x00000000009c67bf faults=0x0000000000005699 fault_us=0x000000000001dbe8 lockwaits=0x00000000000de4ab lockwait_us=0x0000000000749b02 held_us=0x00000000004a0ac1 acquires=0x000000000012ad2f spin_us=0x0000000000de859a maxhold_us=0x000000000004e728 cr3_us=0x00000000000043b8
+KPROF sys=0x0000000000000039 n=0x0000000000000014 us=0x00000000001a3d19
+KPROF sys=0x0000000000000009 n=0x00000000000034ae us=0x00000000001853b0
+KPROF sys=0x000000000000003b n=0x0000000000000010 us=0x000000000006cc64
+KPROF sys=0x0000000000000119 n=0x00000000000a2d1f us=0x000000000001ac15
+KPROF sys=0x0000000000000038 n=0x00000000000000de us=0x00000000000144b5
+KPROF sys=0x0000000000000000 n=0x00000000000018b9 us=0x000000000000fb87
+KPROF sys=0x0000000000000010 n=0x0000000000000216 us=0x000000000000c1f9
+KPROF sys=0x0000000000000011 n=0x0000000000004a03 us=0x000000000000bee8
+KPROF tid=0x0000000000000002 user=0x000000000005450a kern=0x0000000000032845 wait=0x00000000000c2b87
+KPROF tid=0x000000000000000c user=0x000000000013fd55 kern=0x000000000013969f wait=0x000000000014a999
+KPROF tid=0x0000000000000053 user=0x0000000000004069 kern=0x00000000001b3bdd wait=0x0000000000001abd
+KPROF tid=0x0000000000000082 user=0x000000000006adb9 kern=0x000000000001c131 wait=0x00000000001abf1b
+(II) AMLDRAG t_us=10783874 interval_us=1624261 rect=28 full=0 rows=0 front=28 bytes=1472376 present_total_us=26639 present_max_us=11786 damage_extent_pixels=5762330 shadow_bytes=1472376 prepare_total_us=20748 prepare_max_us=11710 submit_total_us=5757 submit_max_us=2568 finish_total_us=134 finish_max_us=111 mouse_packets=16 motion_packets=16 mouse_budget_hits=0 motion_frames=11 latest_motion_to_present_max_us=160
+nosys: firefox-esr pid=12 nr=252 err=38
+SCHEDLOCK waiter=0x0000000000000002 owner=0x0000000000000001 site=0xffffffff80002475 waiter_site=0xffffffff8007ae3e wait_tsc=0x000000003b9cf140 held_tsc=0x000000003b9cfc98
+(II) AMLDRAG t_us=11810831 interval_us=1026957 rect=40 full=0 rows=0 front=40 bytes=1374260 present_total_us=20996 present_max_us=1839 damage_extent_pixels=10833799 shadow_bytes=1374260 prepare_total_us=18564 prepare_max_us=1473 submit_total_us=2331 submit_max_us=729 finish_total_us=101 finish_max_us=53 mouse_packets=0 motion_packets=0 mouse_budget_hits=0 motion_frames=0 latest_motion_to_present_max_us=0
+nosys: firefox-esr pid=12 nr=98 err=38
+(II) AMLDRAG t_us=12823475 interval_us=1012644 rect=183 full=0 rows=0 front=183 bytes=13323036 present_total_us=60157 present_max_us=4162 damage_extent_pixels=23287823 shadow_bytes=13323036 prepare_total_us=43387 prepare_max_us=2694 submit_total_us=15701 submit_max_us=2342 finish_total_us=1069 finish_max_us=326 mouse_packets=131 motion_packets=131 mouse_budget_hits=0 motion_frames=96 latest_motion_to_present_max_us=11407
+SCHEDLOCK waiter=0x0000000000000000 owner=0x0000000000000001 site=0xffffffff8007ae3e waiter_site=0xffffffff8007ae3e wait_tsc=0x000000003b9e27a8 held_tsc=0x000000003b9e78f4
+AMLPROC syscall=0x0000000000000039 pid=0x0000000000000053 end_us=0x0000000000d496c5 lock_us=0x000000000009da63
+(II) AMLDRAG t_us=13956327 interval_us=1132852 rect=102 full=0 rows=0 front=102 bytes=54564 present_total_us=34064 present_max_us=9305 damage_extent_pixels=10435448 shadow_bytes=54564 prepare_total_us=29158 prepare_max_us=8995 submit_total_us=4881 submit_max_us=1157 finish_total_us=25 finish_max_us=1 mouse_packets=131 motion_packets=131 mouse_budget_hits=0 motion_frames=59 latest_motion_to_present_max_us=1968
+(II) AMLDRAG t_us=14962624 interval_us=1006297 rect=91 full=0 rows=0 front=91 bytes=9820576 present_total_us=51124 present_max_us=11219 damage_extent_pixels=13027620 shadow_bytes=9820576 prepare_total_us=22165 prepare_max_us=2468 submit_total_us=27970 submit_max_us=11210 finish_total_us=989 finish_max_us=370 mouse_packets=75 motion_packets=75 mouse_budget_hits=0 motion_frames=37 latest_motion_to_present_max_us=11267
+(II) AMLDRAG t_us=15968828 interval_us=1006204 rect=108 full=0 rows=0 front=108 bytes=34072568 present_total_us=95515 present_max_us=6058 damage_extent_pixels=30232943 shadow_bytes=34072568 prepare_total_us=53388 prepare_max_us=2921 submit_total_us=38049 submit_max_us=3068 finish_total_us=4078 finish_max_us=987 mouse_packets=45 motion_packets=43 mouse_budget_hits=0 motion_frames=30 latest_motion_to_present_max_us=6922
+(II) AMLDRAG t_us=16969894 interval_us=1001066 rect=101 full=0 rows=0 front=101 bytes=147420 present_total_us=29763 present_max_us=2530 damage_extent_pixels=13448407 shadow_bytes=147420 prepare_total_us=26101 prepare_max_us=2513 submit_total_us=3627 submit_max_us=579 finish_total_us=35 finish_max_us=14 mouse_packets=50 motion_packets=50 mouse_budget_hits=0 motion_frames=39 latest_motion_to_present_max_us=225
+(II) AMLDRAG t_us=17971438 interval_us=1001544 rect=120 full=0 rows=0 front=120 bytes=1488672 present_total_us=41620 present_max_us=2985 damage_extent_pixels=16349578 shadow_bytes=1488672 prepare_total_us=32010 prepare_max_us=1876 submit_total_us=9526 submit_max_us=1850 finish_total_us=84 finish_max_us=56 mouse_packets=56 motion_packets=56 mouse_budget_hits=0 motion_frames=47 latest_motion_to_present_max_us=987
+(II) AMLDRAG t_us=18971814 interval_us=1000376 rect=200 full=0 rows=0 front=200 bytes=4374716 present_total_us=52017 present_max_us=3250 damage_extent_pixels=21575359 shadow_bytes=4374716 prepare_total_us=38068 prepare_max_us=3021 submit_total_us=13421 submit_max_us=2149 finish_total_us=528 finish_max_us=355 mouse_packets=192 motion_packets=192 mouse_budget_hits=0 motion_frames=125 latest_motion_to_present_max_us=2100
+WDOG hb sys/s=0x0000000000053e86 disp/s=0x000000000005507c mnow=0x00000004a5213055 tick=0x000000000000372b sidl=0x0000000000000000 sact=0x0000000000000004
+(II) AMLDRAG t_us=19978418 interval_us=1006604 rect=239 full=0 rows=0 front=239 bytes=2060412 present_total_us=55792 present_max_us=3615 damage_extent_pixels=21352250 shadow_bytes=2060412 prepare_total_us=42405 prepare_max_us=2163 submit_total_us=13168 submit_max_us=1554 finish_total_us=219 finish_max_us=83 mouse_packets=254 motion_packets=254 mouse_budget_hits=0 motion_frames=162 latest_motion_to_present_max_us=6040
+nosys: firefox-esr pid=12 nr=48 err=38
+KPROF wall_us=0x0000000000989684 faults=0x00000000000095d3 fault_us=0x000000000016f00b lockwaits=0x000000000028d466 lockwait_us=0x00000000018efb26 held_us=0x00000000008fdcd0 acquires=0x00000000002e6510 spin_us=0x00000000020046a6 maxhold_us=0x00000000000cbe21 cr3_us=0x000000000000bc75
+KPROF sys=0x0000000000000039 n=0x0000000000000001 us=0x000000000009e524
+KPROF sys=0x00000000000000ca n=0x00000000000176a8 us=0x0000000000099907
+KPROF sys=0x0000000000000119 n=0x00000000001ec06c us=0x000000000007cb2d
+KPROF sys=0x0000000000000009 n=0x0000000000002437 us=0x0000000000077b9c
+KPROF sys=0x0000000000000001 n=0x00000000000085d6 us=0x000000000004ded2
+KPROF sys=0x0000000000000015 n=0x00000000000004b3 us=0x0000000000048dd0
+KPROF sys=0x0000000000000000 n=0x0000000000009894 us=0x0000000000043c91
+KPROF sys=0x000000000000002f n=0x0000000000019d9b us=0x000000000002c6fd
+KPROF tid=0x0000000000000002 user=0x00000000000a78ee kern=0x000000000004082d wait=0x0000000000159006
+KPROF tid=0x000000000000000c user=0x000000000018c367 kern=0x000000000007b29a wait=0x00000000003cb303
+KPROF tid=0x0000000000000018 user=0x000000000001bf35 kern=0x00000000000205ea wait=0x00000000000bba08
+KPROF tid=0x0000000000000036 user=0x000000000002d573 kern=0x00000000000cbcd6 wait=0x000000000006ecae
+KPROF tid=0x0000000000000043 user=0x00000000000b5490 kern=0x0000000000012882 wait=0x0000000000080f89
+KPROF tid=0x0000000000000052 user=0x0000000000000076 kern=0x0000000000000061 wait=0x000000000016f704
+KPROF tid=0x0000000000000082 user=0x000000000013c1cd kern=0x000000000007f00f wait=0x00000000007bc796
+KPROF tid=0x00000000000000c1 user=0x000000000015949a kern=0x000000000004aefa wait=0x000000000010ebd2
+KPROF tid=0x00000000000000e2 user=0x00000000000e14f1 kern=0x000000000004c3ca wait=0x0000000000099f01
+(II) AMLDRAG t_us=20984926 interval_us=1006508 rect=138 full=0 rows=0 front=138 bytes=4796644 present_total_us=40134 present_max_us=3362 damage_extent_pixels=10904883 shadow_bytes=4796644 prepare_total_us=27401 prepare_max_us=3349 submit_total_us=11839 submit_max_us=1722 finish_total_us=894 finish_max_us=614 mouse_packets=137 motion_packets=137 mouse_budget_hits=0 motion_frames=83 latest_motion_to_present_max_us=649
+(II) AMLDRAG t_us=22112189 interval_us=1127263 rect=91 full=0 rows=0 front=91 bytes=3958024 present_total_us=28439 present_max_us=2283 damage_extent_pixels=13118169 shadow_bytes=3958024 prepare_total_us=23166 prepare_max_us=1797 submit_total_us=4778 submit_max_us=1919 finish_total_us=495 finish_max_us=358 mouse_packets=54 motion_packets=54 mouse_budget_hits=0 motion_frames=44 latest_motion_to_present_max_us=438
+(II) AMLDRAG t_us=23124545 interval_us=1012356 rect=133 full=0 rows=0 front=133 bytes=23456416 present_total_us=45545 present_max_us=10968 damage_extent_pixels=8902887 shadow_bytes=23456416 prepare_total_us=17178 prepare_max_us=10901 submit_total_us=25617 submit_max_us=2605 finish_total_us=2750 finish_max_us=415 mouse_packets=160 motion_packets=160 mouse_budget_hits=0 motion_frames=107 latest_motion_to_present_max_us=469
+(II) AMLDRAG t_us=24162150 interval_us=1037605 rect=87 full=0 rows=0 front=87 bytes=9660880 present_total_us=38689 present_max_us=5044 damage_extent_pixels=12075087 shadow_bytes=9660880 prepare_total_us=25650 prepare_max_us=2327 submit_total_us=12187 submit_max_us=2596 finish_total_us=852 finish_max_us=344 mouse_packets=94 motion_packets=92 mouse_budget_hits=0 motion_frames=54 latest_motion_to_present_max_us=6605
+(II) AMLDRAG t_us=25167469 interval_us=1005319 rect=121 full=0 rows=0 front=121 bytes=194508 present_total_us=6180 present_max_us=556 damage_extent_pixels=226663 shadow_bytes=194508 prepare_total_us=650 prepare_max_us=178 submit_total_us=5484 submit_max_us=373 finish_total_us=46 finish_max_us=5 mouse_packets=175 motion_packets=175 mouse_budget_hits=0 motion_frames=119 latest_motion_to_present_max_us=623
+(II) AMLDRAG t_us=26168109 interval_us=1000640 rect=119 full=0 rows=0 front=119 bytes=5224976 present_total_us=52819 present_max_us=6748 damage_extent_pixels=13914216 shadow_bytes=5224976 prepare_total_us=34799 prepare_max_us=3907 submit_total_us=16809 submit_max_us=3024 finish_total_us=1211 finish_max_us=619 mouse_packets=135 motion_packets=135 mouse_budget_hits=0 motion_frames=87 latest_motion_to_present_max_us=1088
+(II) AMLDRAG t_us=27169692 interval_us=1001583 rect=148 full=0 rows=0 front=148 bytes=4186012 present_total_us=69045 present_max_us=9881 damage_extent_pixels=15621927 shadow_bytes=4186012 prepare_total_us=39788 prepare_max_us=3026 submit_total_us=28519 submit_max_us=8834 finish_total_us=738 finish_max_us=111 mouse_packets=199 motion_packets=199 mouse_budget_hits=0 motion_frames=103 latest_motion_to_present_max_us=570
+(II) AMLDRAG t_us=28189142 interval_us=1019450 rect=122 full=0 rows=0 front=122 bytes=6971884 present_total_us=59053 present_max_us=2778 damage_extent_pixels=14290587 shadow_bytes=6971884 prepare_total_us=32980 prepare_max_us=1931 submit_total_us=25356 submit_max_us=1609 finish_total_us=717 finish_max_us=74 mouse_packets=112 motion_packets=112 mouse_budget_hits=0 motion_frames=62 latest_motion_to_present_max_us=556
+(II) AMLDRAG t_us=29189827 interval_us=1000685 rect=123 full=0 rows=0 front=123 bytes=7309208 present_total_us=55755 present_max_us=1969 damage_extent_pixels=15898479 shadow_bytes=7309208 prepare_total_us=32286 prepare_max_us=1783 submit_total_us=22452 submit_max_us=1376 finish_total_us=1017 finish_max_us=72 mouse_packets=57 motion_packets=57 mouse_budget_hits=0 motion_frames=44 latest_motion_to_present_max_us=225
+WDOG hb sys/s=0x00000000000ca0dc disp/s=0x00000000000cb930 mnow=0x00000006f9803b4f tick=0x000000000000594b sidl=0x0000000000000000 sact=0x0000000000000005
+(II) AMLDRAG t_us=30201154 interval_us=1011327 rect=98 full=0 rows=0 front=98 bytes=11395396 present_total_us=67114 present_max_us=3623 damage_extent_pixels=23685051 shadow_bytes=11395396 prepare_total_us=42457 prepare_max_us=2236 submit_total_us=23033 submit_max_us=1834 finish_total_us=1624 finish_max_us=537 mouse_packets=5 motion_packets=5 mouse_budget_hits=0 motion_frames=5 latest_motion_to_present_max_us=111
+[kprof] VM exited (0); 658899 samples saved to /home/neko/Desktop/AMLAOT/target/acpi-kernel-xorg-desktop/profiles/kprof-20261128-143943.json.gz
+[kprof] web app still at http://127.0.0.1:8765/ - press Ctrl-C to quit
+
