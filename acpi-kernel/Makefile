@@ -187,7 +187,7 @@ $(eval $(call jinx_artifact,$(XORG_LS),busybox-ls,usr/bin/busybox-ls))
 XORG_DISK := $(XORG_DESKTOP_BUILD)/acpi-xorg.img
 XORG_APPS := $(XORG_BUILD)/busybox $(XORG_BUILD)/xorg-probe $(XORG_BUILD)/Xvfb \
 	$(XORG_DESKTOP_ASSETS)/dwm $(XORG_DESKTOP_ASSETS)/xeyes $(XORG_BUILD)/picom $(XORG_BUILD)/xsetroot $(XORG_BUILD)/xwallpaper $(XORG_BUILD)/xdpyinfo $(XORG_BUILD)/x11perf $(XORG_BUILD)/xcalc $(XORG_BUILD)/grep $(XORG_BUILD)/sed $(XORG_BUILD)/awk $(XORG_BUILD)/tail $(XORG_BUILD)/head $(XORG_BUILD)/find $(XORG_BUILD)/xargs $(XORG_BUILD)/sort $(XORG_BUILD)/uniq $(XORG_BUILD)/cut $(XORG_BUILD)/tr $(XORG_BUILD)/wc $(XORG_BUILD)/tee $(XORG_BUILD)/diff $(XORG_BUILD)/patch $(XORG_BUILD)/file $(XORG_BUILD)/strings $(XORG_BUILD)/stat $(XORG_BUILD)/readlink $(XORG_BUILD)/realpath $(XORG_BUILD)/lspci $(XORG_BUILD)/lscpu $(XORG_BUILD)/clear $(XORG_BUILD)/tar $(XORG_BUILD)/gzip $(XORG_BUILD)/xz $(XORG_BUILD)/lua $(XORG_BUILD)/sqlite3 $(XORG_BUILD)/cmatrix $(XORG_BUILD)/nyancat $(XORG_BUILD)/python3.15 $(XORG_BUILD)/python3 $(XORG_BUILD)/python $(XORG_BUILD)/date $(XORG_BUILD)/sleep $(XORG_BUILD)/conky $(XORG_BUILD)/btop $(XORG_BUILD)/git $(XORG_BUILD)/less $(XORG_BUILD)/make $(XORG_BUILD)/nproc $(XORG_BUILD)/sh $(ST_BUILD)/st \
-	$(XORG_BUILD)/nsxiv $(XORG_BUILD)/nano $(XORG_BUILD)/vim $(XORG_BUILD)/lite-xl $(XORG_BUILD)/iasl $(XORG_BUILD)/acpixtract $(XORG_BUILD)/aac $(XORG_BUILD)/clang $(XORG_BUILD)/ld.lld $(XORG_BUILD)/llvm-link $(XORG_BUILD)/opt $(XORG_BUILD)/uacpi-test-runner $(XORG_BUILD)/uacpi-barebones-test-runner \
+	$(XORG_BUILD)/nsxiv $(XORG_BUILD)/screenshot $(XORG_BUILD)/nano $(XORG_BUILD)/vim $(XORG_BUILD)/lite-xl $(XORG_BUILD)/iasl $(XORG_BUILD)/acpixtract $(XORG_BUILD)/aac $(XORG_BUILD)/clang $(XORG_BUILD)/ld.lld $(XORG_BUILD)/llvm-link $(XORG_BUILD)/opt $(XORG_BUILD)/uacpi-test-runner $(XORG_BUILD)/uacpi-barebones-test-runner \
 	$(BASH_BUILD)/fastfetch $(XORG_BUILD)/glxgears $(XORG_BUILD)/glxinfo
 XORG_BASH := bin/bash=$(BASH_BUILD)/bash.elf
 XORG_DATA := $(XORG_BUILD)/xorg-default.xkm config/dwm-fonts.conf config/conky.conf $(wildcard initramfs/*)
@@ -294,6 +294,7 @@ $(eval $(call jinx_artifact,$(XORG_BUILD)/tls/ca-certificates.crt,ca-certificate
 busybox: $(XORG_BUILD)/busybox
 
 $(eval $(call jinx_artifact,$(XORG_BUILD)/nsxiv,nsxiv,usr/bin/nsxiv))
+$(eval $(call jinx_artifact,$(XORG_BUILD)/screenshot,screenshot,usr/bin/screenshot))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/netsurf,netsurf,usr/bin/netsurf-fb))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/netsurf-res,netsurf,usr/share/netsurf))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/nano,nano,usr/bin/nano))

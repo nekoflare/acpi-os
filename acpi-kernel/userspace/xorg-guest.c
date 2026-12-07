@@ -530,7 +530,7 @@ mouse_ready(int fd, int ready, void *data)
     if (!(ready & X_NOTIFY_READ))
         return;
     DeviceIntPtr mouse = data;
-    static const int button_map[] = {1, 3, 2};
+    static const int button_map[] = {1, 3, 2, 8, 9};
     // Pass QEMU's motion through 1:1. Xvfb's default acceleration slows small
     // moves and doubles fast ones, which makes games (GLFW without raw input
     // measures warped core motion) feel erratic. The device only has its
@@ -556,13 +556,24 @@ mouse_ready(int fd, int ready, void *data)
             valuator_mask_set(&mask, 1, dy);
             QueuePointerEvents(mouse, MotionNotify, 0, POINTER_RELATIVE, &mask);
         }
-        for (unsigned bit = 0; bit < 3; ++bit) {
+        for (unsigned bit = 0; bit < 5; ++bit) {
             unsigned mask = 1U << bit;
             if ((buttons ^ packet[4]) & mask)
                 QueuePointerEvents(mouse, packet[4] & mask ? ButtonPress : ButtonRelease,
                                    button_map[bit], 0, NULL);
         }
         buttons = packet[4];
+        // Wheel notches are signed counts, positive away from the user (up)
+        // and to the right. Core X reports each notch as a 4/5/6/7 click.
+        int wheel[2] = {(int8_t)packet[5], (int8_t)packet[6]};
+        for (unsigned axis = 0; axis < 2; ++axis) {
+            int notches = wheel[axis];
+            int button = axis ? (notches > 0 ? 7 : 6) : (notches > 0 ? 4 : 5);
+            for (int n = notches < 0 ? -notches : notches; n > 0; --n) {
+                QueuePointerEvents(mouse, ButtonPress, button, 0, NULL);
+                QueuePointerEvents(mouse, ButtonRelease, button, 0, NULL);
+            }
+        }
     }
     timing.mouse_packets += count;
     if (bytes == sizeof(packets))

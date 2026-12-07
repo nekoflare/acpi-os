@@ -21,7 +21,7 @@ Candidate packages for `acpi-kernel/recipes`. Pick by ID and I'll add them.
 - [ ] **R12 `slstatus`** — clock/CPU/memory status for dwm; simple `libx11` build, reads `/proc`.
 - [ ] **R13 `libxaw`** — unlocks classic X apps; deps `libxmu`, `libxt`, `libx11`.
 - [ ] **R14 `xclock` / `xcalc` / `xmessage`** — after `libxaw`; stress arcs, lines, text, and fonts. `xlogo` needs only `libx11`.
-- [ ] **R15 `xwd`** — in-guest screenshots; `libx11` only.
+- [x] **R15 screenshots** — done as `recipes/screenshot` (`userspace/screenshot.c`, X11 → PNG, dynamic libX11 + libz) instead of `xwd`; dwm binds Print / Shift+Print / Mod+Print, plus Ctrl+ the same keys to also copy to the clipboard (`-c`, image/png).
 - [ ] **R16 `netpbm`** — convert `xwd`/PPM to PNG; also useful for boot-check artifacts.
 - [ ] **R17 `xdotool`** — scripted X input for boot checks; `libxtst` already packaged.
 - [ ] **R18 `xclip`** — clipboard support for st.

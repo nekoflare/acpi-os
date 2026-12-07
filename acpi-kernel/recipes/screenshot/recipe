@@ -1,0 +1,18 @@
+version=1.0
+revision=2
+cross_compile=yes
+builddeps="musl-cxx libx11 libx11-shared libxcb-shared libxau-shared libxdmcp-shared xorgproto zlib zlib-shared"
+
+# userspace/screenshot.c: X screen/window capture to PNG, dynamically linked
+# against the shared libX11 and libz that the desktop image already ships.
+build() {
+    export PATH="$sysroot/opt/acpi-musl-cxx/bin:$PATH"
+    rm -rf shlib
+    mkdir shlib
+    ln -s "$sysroot"/usr/lib/*.so* shlib/ 2>/dev/null || true
+    x86_64-buildroot-linux-musl-gcc -O2 $APP_CPU_FLAGS -Wall -Wextra -Werror \
+        -I"$sysroot/usr/include" "$base_dir/userspace/screenshot.c" \
+        -L"$PWD/shlib" -Wl,-rpath-link,"$PWD/shlib" -lX11 -lz -o screenshot
+    x86_64-buildroot-linux-musl-strip screenshot
+}
+package() { package_app screenshot; }

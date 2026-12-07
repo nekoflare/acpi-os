@@ -112,6 +112,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Include ("virtio.asl")
     Include ("virtio-blk.asl")
     Include ("net-virtio.asl")
+    Include ("virtio-gpu.asl")
     Include ("net-ip.asl")
     Include ("net-inet.asl")
     Include ("net-sock.asl")
@@ -956,9 +957,14 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Name (MSCT, Zero)
     Name (MSPH, Zero)
     Name (MSDX, Zero)
+    Name (MSDY, Zero)
+    Name (MSID, Zero) // PS/2 device ID: 0 plain, 3 IntelliMouse, 4 Explorer
+    Name (MSXB, Zero) // Explorer side buttons 4 and 5, kept across scroll-only packets
 
-    // Each record is signed LE16 dx, signed LE16 dy (down positive),
-    // a PS/2 button-state byte, and three reserved zero bytes.
+    // Each record is signed LE16 dx, signed LE16 dy (down positive), a button
+    // byte (bits 0-2 PS/2 left/right/middle, bits 3-4 side/extra), a signed
+    // vertical wheel byte (up positive), a signed horizontal wheel byte
+    // (right positive), and one reserved zero byte.
     Method (MSPK, 1, NotSerialized)
     {
         If (!MSCT)
@@ -974,20 +980,52 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             MSCT = 2
             Return (Zero)
         }
+        If (MSCT == 2 && MSID)
+        {
+            MSDY = Arg0
+            MSCT = 3
+            Return (Zero)
+        }
+        Local1 = Arg0
+        Local2 = Zero // vertical wheel, up positive
+        Local3 = Zero // horizontal wheel, right positive
+        If (MSCT == 3)
+        {
+            Local1 = MSDY
+            If (MSID == 3)
+            {
+                Local2 = Zero - Arg0
+                If (Arg0 & 0x80) { Local2 = 256 - Arg0 }
+            }
+            Else
+            {
+                // Same decoding as Linux psmouse IMEX: 6-bit scroll packets
+                // carry bits 6/7, otherwise a 4-bit wheel plus side buttons.
+                Local4 = Arg0 & 0xC0
+                If (Local4 == 0x80) { Local2 = (Arg0 & 32) - (Arg0 & 31) }
+                ElseIf (Local4 == 0x40) { Local3 = (Arg0 & 32) - (Arg0 & 31) }
+                Else
+                {
+                    Local2 = (Arg0 & 8) - (Arg0 & 7)
+                    MSXB = (Arg0 >> 4) & 3
+                }
+            }
+        }
         MSCT = Zero
         If (!MSOP) { Return (Zero) }
 
         Local0 = MSDX
-        Local1 = Arg0
         If (MSPH & 0x10) { Local0 -= 256 }
         If (MSPH & 0x20) { Local1 -= 256 }
         If (MSPH & 0x40) { Local0 = Zero }
         If (MSPH & 0x80) { Local1 = Zero }
-        Local2 = (MSTL + 8) & 511
-        If (Local2 == MSHD) { MSHD = (MSHD + 8) & 511 }
+        Local4 = (MSTL + 8) & 511
+        If (Local4 == MSHD) { MSHD = (MSHD + 8) & 511 }
         XSTQ (XADR (MSBF) + MSTL,
-            (Local0 & 0xFFFF) | (((Zero - Local1) & 0xFFFF) << 16) | ((MSPH & 7) << 32))
-        MSTL = Local2
+            (Local0 & 0xFFFF) | (((Zero - Local1) & 0xFFFF) << 16) |
+            (((MSPH & 7) | (MSXB << 3)) << 32) | ((Local2 & 0xFF) << 40) |
+            ((Local3 & 0xFF) << 48))
+        MSTL = Local4
         Return (Zero)
     }
 
@@ -1141,12 +1179,57 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (Zero)
     }
 
+    // Read one byte from the auxiliary port while it is polled during setup.
+    Method (MSRB, 0, NotSerialized)
+    {
+        Local0 = 0x10000
+        While (Local0)
+        {
+            Local1 = KSTA
+            If ((Local1 & 0x21) == 0x21)
+            {
+                Local2 = KDAT
+                If (Local1 & 0xC0) { Return (Ones) }
+                Return (Local2)
+            }
+            If (Local1 & One) { KIRQ () }
+            Decrement (Local0)
+        }
+        Return (Ones)
+    }
+
+    // Send a sample-rate knock sequence and return the reported device ID.
+    Method (MSKN, 3, NotSerialized)
+    {
+        If (!MSSC (0xF3) || !MSSC (Arg0) || !MSSC (0xF3) || !MSSC (Arg1) ||
+            !MSSC (0xF3) || !MSSC (Arg2) || !MSSC (0xF2)) { Return (Ones) }
+        Return (MSRB ())
+    }
+
     Method (MSST, 1, NotSerialized)
     {
         If (!MSBA || (MSBA == PIBA && MSRE == PIRE) ||
             (MSBA == KBBA && MSRE == KBRE)) { Return (Zero) }
         If (!KBCM (0xA8)) { Return (Zero) } // Enable auxiliary port
-        If (MSSC (0xF6) && MSSC (0xF4))
+        If (!MSSC (0xF6)) { KBCM (0xA7)
+            Return (Zero) }
+        // IntelliMouse (ID 3) adds a wheel byte; Explorer (ID 4) adds side
+        // buttons and horizontal scrolling. Fall back to 3-byte packets.
+        MSID = Zero
+        MSXB = Zero
+        If (MSKN (200, 100, 80) == 3)
+        {
+            MSID = 3
+            If (MSKN (200, 200, 80) == 4) { MSID = 4 }
+        }
+        If (MSID)
+        {
+            // Restore the default rate; a failure leaves the knocked mode intact.
+            If (MSSC (0xF3)) { MSSC (100) }
+            PNUM ("PS/2 mouse wheel ID=0x", MSID)
+            PUTS ("")
+        }
+        If (MSSC (0xF4))
         {
             IREG (MSBA, MSRE + One, Arg0 << 24)
             IREG (MSBA, MSRE, MSVC | MSFL)
@@ -1339,12 +1422,12 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (Arg0) { LREG (0xB0, Zero) }
         If (Local0) { KWAK () }
         // A partial PS/2 mouse packet cannot make a descriptor readable.
-        If (Arg0 == KBVC || Local1 != MSTL) { PWAK (One) }
+        If (Arg0 == KBVC || Local1 != MSTL) { PWAK (One, Zero) }
         ElseIf (Arg0 == LAVC && XIDX () == Zero)
         {
             // Readiness changes wake pollers directly; ticks only expire
             // deadlines, with a full recheck every 100 ms as a safety net.
-            PWAK (!(TICK % 10))
+            PWAK (!(TICK % 10), Zero)
         }
     }
 
@@ -2029,6 +2112,8 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Name (TSKG, 944) // Shared kernel PML4 generation in this task's private root
     Name (TSSG, 952) // Backed pages in the sparse userspace stack
     Name (TSDW, 920) // On DKWH: write barrier to wait for, or zero to restart
+    Name (TSPD, 928) // On PLHD: wake signature of the objects its last scan read, see SKCG
+    Name (TSSD, 936) // On SKWH: wake signature of the descriptor it is blocked on
     Name (TSVP, 960) // Parent task suspended by vfork
     Name (TSGL, 968) // Thread group leader, zero in the leader itself
     Name (TSTN, 976) // Next thread in the group, starting at the leader
@@ -5794,6 +5879,26 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         SPNM (" cr3_us=0x", XLKP (0x104) / CTMH)
         SPUT (0x0D)
         SPUT (0x0A)
+        SPNM ("KPROF epoll ready=0x", EPIM)
+        SPNM (" empty=0x", EPZT)
+        SPNM (" blocked=0x", EPBL)
+        SPNM (" et_held=0x", EPET)
+        SPNM (" last_tid=0x", EPLT)
+        SPNM (" last_events=0x", EPLM)
+        SPNM (" rechecks=0x", PWSC)
+        SPNM (" skipped=0x", PWSK)
+        SPNM (" sknt=0x", SKNP)
+        SPNM (" sknt_us=0x", SKNC / CTMH)
+        SPUT (0x0D)
+        SPUT (0x0A)
+        EPIM = Zero
+        EPZT = Zero
+        EPBL = Zero
+        EPET = Zero
+        PWSC = Zero
+        PWSK = Zero
+        SKNP = Zero
+        SKNC = Zero
         Local1 = Zero
         While (Local1 < 8)
         {
@@ -6359,9 +6464,11 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // Return the supported event mask for a descriptor.
     Method (PRDY, 2, NotSerialized)
     {
+        // Each answer also adds what it depends on to PDEP; see SKCG.
         If (Arg1 >> 31) { Return (Zero) } // Negative descriptors are ignored.
         If (!Arg1 && SSTD (Arg0, Arg1))
         {
+            PDEP = Ones
             If (!KRDY) { Return (8) } // POLLERR
             If (KBHD != KEND) { Return (0x41) } // POLLIN | POLLRDNORM
             Return (Zero)
@@ -6369,8 +6476,16 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (SSTD (Arg0, Arg1)) { Return (0x104) } // POLLOUT | POLLWRNORM
         Local0 = UFDL (Arg0, Arg1)
         If (!Local0) { Return (0x20) } // POLLNVAL
-        If (XVWD (Local0, Ones) == XADR (SKND)) { Return (SKRD (Local0)) }
-        If (XVWD (Local0, Ones) == XADR (INND)) { Return (INRD (Local0)) }
+        If (XVWD (Local0, Ones) == XADR (SKND))
+        {
+            PDEP |= SKDP (Local0)
+            Return (SKRD (Local0))
+        }
+        If (XVWD (Local0, Ones) == XADR (INND))
+        {
+            PDEP = Ones
+            Return (INRD (Local0))
+        }
         If (DVSP (XVWD (Local0, Ones))) { Return (0x145) }
         If (XVWD (Local0, Ones) == XADR (EPND))
         {
@@ -6379,6 +6494,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         }
         If (XVWD (Local0, Ones) == XADR (EFND))
         {
+            PDEP |= PDHB (Local0)
             Local1 = XVWD (Local0 + EFCT, Ones)
             Local2 = Zero
             If (Local1) { Local2 = 0x41 } // POLLIN | POLLRDNORM
@@ -6387,11 +6503,13 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         }
         If (Local0 == MSOP)
         {
+            PDEP = Ones
             If (MSHD != MSTL) { Return (0x41) }
             Return (Zero)
         }
         If (Local0 == KSOP)
         {
+            PDEP = Ones
             If (KSHD != KSTL) { Return (0x41) }
             Return (Zero)
         }
@@ -6420,9 +6538,10 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (Local1)
     }
 
-    // Recheck poll and epoll waiters after a readiness change (Arg0 set), or
-    // only those whose deadline has passed.
-    Method (PWAK, 1, NotSerialized)
+    // Recheck poll and epoll waiters: all of them after an untracked
+    // readiness change (Arg0 set), otherwise those whose signature meets the
+    // changed objects Arg1 (see SKCG) and those whose deadline has passed.
+    Method (PWAK, 2, NotSerialized)
     {
         Local0 = Zero
         Local1 = PLHD
@@ -6431,14 +6550,18 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         While (Local1)
         {
             Local2 = XVWD (Local1, Ones)
-            If (!Arg0 && Local5 < XVWD (Local1 + TSDL, Ones))
+            If (!Arg0 && Local5 < XVWD (Local1 + TSDL, Ones) &&
+                !(XVWD (Local1 + TSPD, Ones) & Arg1))
             {
+                Increment (PWSK)
                 Local0 = Local1
                 Local1 = Local2
                 Continue
             }
+            Increment (PWSC)
             Local3 = XVWD (Local1 + TSFR, Ones)
             Local6 = XVWD (Local3 + 14 * 8, Ones) // Syscall number while blocked
+            PDEP = Zero
             If (Local6 == 232 || Local6 == 281)
             {
                 Local4 = EPSC (Local1, XVWD (Local3 + 8 * 8, Ones), XVWD (Local3 + 9 * 8, Ones),
@@ -6449,6 +6572,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 Local4 = PSCN (Local1, XVWD (Local3 + 8 * 8, Ones),
                     XVWD (Local3 + 9 * 8, Ones))
             }
+            XSTQ (Local1 + TSPD, PDEP)
             If (Local4 || Local5 >= XVWD (Local1 + TSDL, Ones))
             {
                 If (Local0) { XSTQ (Local0, Local2) }
@@ -6464,9 +6588,11 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // A deadline of Ones means an indefinite wait.
     Method (SYPL, 3, NotSerialized)
     {
+        PDEP = Zero
         Local0 = PSCN (Arg0, XVWD (Arg1 + 8 * 8, Ones),
             XVWD (Arg1 + 9 * 8, Ones))
         If (Local0 || Arg2 <= MNOW ()) { Return (Local0) }
+        XSTQ (Arg0 + TSPD, PDEP)
         XSTQ (Arg0 + TSDL, Arg2)
         XSTQ (Arg0, PLHD)
         PLHD = Arg0
@@ -6599,7 +6725,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             XSTQ (Local6 + 8, Local3)
             XSTQ (Local6 + 16, Local4)
             XSTQ (Local6 + 24, Local1)
-            SKCH = One
+            SKCG (Arg1)
             Return (Zero)
         }
         If (Local5 == Ones) { Return (Zero - 2) } // ENOENT
@@ -6620,20 +6746,24 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         }
         XSTQ (Local5 + 8, Local3)
         XSTQ (Local5 + 16, Local4)
-        SKCH = One
+        SKCG (Arg1)
         Return (Zero)
     }
 
     // Collect up to Arg3 ready events of epoll description Arg1 into user
     // memory at Arg2. With Arg4 set, only report whether any is ready.
+    // EPOLLET keeps the readiness last seen in bits 32-47 of the entry mask
+    // and reports only bits that have risen since, so an entry that stays
+    // ready (a writable socket) is reported once instead of on every call.
+    // Only real scans (Arg4 Zero) record what they saw.
     Method (EPSN, 5, NotSerialized)
     {
+        PDEP |= PDHB (Arg1) // epoll_ctl on this instance marks it
         Local0 = XVWD (Arg1 + EPEN, Ones)
         If (!Local0) { Return (Zero) }
         Local1 = Zero // Events reported
         Local2 = Zero
-        Local7 = XVWD (Arg1 + EPHW, Ones)
-        While (Local2 < Local7 && Local1 < Arg3)
+        While (Local2 < XVWD (Arg1 + EPHW, Ones) && Local1 < Arg3)
         {
             Local3 = Local0 + Local2 * 32
             Local4 = XVWD (Local3, Ones)
@@ -6647,11 +6777,19 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 {
                     // EPOLLERR and EPOLLHUP are always reported.
                     Local6 = PRDY (Arg0, Local4 - One) & ((Local5 & 0xFFFF) | 0x18)
+                    If (Local5 & 0x80000000) // EPOLLET
+                    {
+                        Local7 = Local6 & ~((Local5 >> 32) & 0xFFFF)
+                        If (!Arg4) { XSTQ (Local3 + 8, (Local5 & 0xFFFFFFFF) | (Local6 << 32)) }
+                        If (Local6 && !Local7) { Increment (EPET) }
+                        If (!Local7) { Local6 = Zero }
+                    }
                 }
             }
             If (Local6)
             {
                 If (Arg4) { Return (One) }
+                If (!Local1) { EPLM = Local6 }
                 XSTQ (XADR (EPEV), Local6)
                 XSTQ (XADR (EPEV) + 4, XVWD (Local3 + 16, Ones))
                 If (!UCOP (Arg0, Arg2 + Local1 * 12, XADR (EPEV), 12)) { Return (Zero - 14) }
@@ -6686,9 +6824,23 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Local0 = XVWD (Arg1 + 5 * 8, Ones) & 0xFFFFFFFF
         Local1 = Ones
         If (!(Local0 >> 31)) { Local1 = MNOW () + Local0 * 1000000 }
+        PDEP = Zero
         Local2 = EPSC (Arg0, XVWD (Arg1 + 8 * 8, Ones), XVWD (Arg1 + 9 * 8, Ones),
             XVWD (Arg1 + 12 * 8, Ones))
-        If (Local2 || Local1 <= MNOW ()) { Return (Local2) }
+        If (Local2)
+        {
+            Increment (EPIM)
+            EPLT = XVWD (Arg0 + TSTD, Ones)
+            If (!EPLT && XVWD (Arg0 + TSPR, Ones)) { EPLT = XVWD (XVWD (Arg0 + TSPR, Ones) + PRID, Ones) }
+            Return (Local2)
+        }
+        If (Local1 <= MNOW ())
+        {
+            Increment (EPZT)
+            Return (Local2)
+        }
+        Increment (EPBL)
+        XSTQ (Arg0 + TSPD, PDEP)
         XSTQ (Arg0 + TSDL, Local1)
         XSTQ (Arg0, PLHD)
         PLHD = Arg0
@@ -6738,7 +6890,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 Return (Ones)
             }
             XSTQ (Arg1 + EFCT, Local1 + Local0)
-            If (Local0) { SKCH = One }
+            If (Local0) { SKCG (Arg1) }
             Return (8)
         }
         If (!Local1)
@@ -6751,7 +6903,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         XSTQ (XADR (EFBF), Local0)
         If (!UCOP (Arg0, Arg2, XADR (EFBF), 8)) { Return (Zero - 14) }
         XSTQ (Arg1 + EFCT, Local1 - Local0)
-        SKCH = One // A blocked writer may fit now.
+        SKCG (Arg1) // A blocked writer may fit now.
         Return (8)
     }
 
@@ -6798,6 +6950,63 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     })
     Name (SKWH, Zero) // Tasks waiting for socket I/O
     Name (SKCH, Zero) // A socket state change can unblock a waiter.
+
+    // Filtered wakeups. SKCH = One makes SKNT recheck every poll, epoll and
+    // socket I/O waiter. Hot paths that know which object changed call SKCG
+    // instead, which sets that object's bit in SKCB. Each waiter keeps a
+    // 64-bit signature of the objects its readiness depends on (TSPD, TSSD),
+    // and SKNT rechecks only the waiters whose signature meets SKCB. A
+    // signature of Ones depends on everything. The readiness of a unix socket
+    // or pipe end X comes from its own ring and from its peer's ring, so its
+    // signature covers X and SKPR of X, and a ring change marks the ring's owner.
+    Name (SKCB, Zero) // Objects changed since the last SKNT
+    Name (PDEP, Zero) // Signature accumulated by PRDY and EPSN during one scan
+
+    Method (PDHB, 1, NotSerialized)
+    {
+        Return (One << (((Arg0 >> 6) ^ (Arg0 >> 12) ^ (Arg0 >> 18)) & 63))
+    }
+
+    // Readiness of object Arg0 may have changed.
+    Method (SKCG, 1, NotSerialized)
+    {
+        SKCB |= PDHB (Arg0)
+    }
+
+    // Signature of unix socket or pipe end Arg0: itself and its peer.
+    Method (SKDP, 1, NotSerialized)
+    {
+        Local0 = PDHB (Arg0)
+        Local1 = XVWD (Arg0 + SKPR, Ones)
+        If (Local1) { Local0 |= PDHB (Local1) }
+        Return (Local0)
+    }
+
+    // Signature for a task blocking in socket I/O on its descriptor in RDI.
+    Method (SKWD, 1, NotSerialized)
+    {
+        Local0 = XVWD (Arg0 + TSFR, Ones)
+        Local1 = UFDL (Arg0, XVWD (Local0 + 8 * 8, Ones) & 0xFFFFFFFF)
+        If (!Local1) { Return (Ones) }
+        Local2 = XVWD (Local1, Ones)
+        If (Local2 == XADR (SKND)) { Return (SKDP (Local1)) }
+        If (Local2 == XADR (EFND)) { Return (PDHB (Local1)) }
+        Return (Ones)
+    }
+
+    // Wakeup statistics, printed by KPDM: epoll calls that returned events at
+    // once, returned empty without waiting, or blocked; EPOLLET reports held
+    // back; waiter rechecks done and skipped; SKNT passes and their cycles.
+    Name (EPIM, Zero)
+    Name (EPZT, Zero)
+    Name (EPBL, Zero)
+    Name (EPET, Zero)
+    Name (EPLT, Zero) // Thread of the last immediate return
+    Name (EPLM, Zero) // Events of its first reported entry
+    Name (PWSC, Zero)
+    Name (PWSK, Zero)
+    Name (SKNP, Zero)
+    Name (SKNC, Zero)
 
     // The terminal emulator handles input editing on the master side.
     Method (STIO, 4, NotSerialized)
@@ -7387,7 +7596,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             }
             Increment (Local3)
         }
-        SKCH = One
+        SKCG (Local1)
         Return (Local2)
     }
 
@@ -7444,7 +7653,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             XSTQ (Arg1 + SKRH, (Local5 + 8 + Local2) & SKMS)
             MSGN = Local2 + 8
             If (!(Arg3 & 0x200)) { SKDR (Arg1, Local5, Local2 + 8) }
-            SKCH = One
+            SKCG (Arg1)
         }
         If (Local1 < Local2) { MSGF = 0x20 }
         If (Local7 && !Local1) { Return (Local7) }
@@ -7529,7 +7738,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             XSTQ (Local0 + SKRH, (Local5 + Local4) & SKMS)
             If (!(Arg4 & 0x200)) { SKDR (Local0, Local5, Local4) }
         }
-        SKCH = One
+        SKCG (Local0)
         Return (Local4)
     }
 
@@ -7898,13 +8107,20 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (SKRW (Arg0, UFDL (Arg0, Local1 & 0xFFFFFFFF), Local2, Local3, Local0))
     }
 
-    Method (SKWK, 0, NotSerialized)
+    // Retry the socket I/O waiters whose signature meets Arg0.
+    Method (SKWK, 1, NotSerialized)
     {
         Local0 = Zero
         Local1 = SKWH
         While (Local1)
         {
             Local2 = XVWD (Local1, Ones)
+            If (!(XVWD (Local1 + TSSD, Ones) & Arg0))
+            {
+                Local0 = Local1
+                Local1 = Local2
+                Continue
+            }
             Local3 = XVWD (Local1 + TSFR, Ones)
             Local4 = SKIO (Local1, Local3)
             If (Local4 != Ones)
@@ -7919,21 +8135,37 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         }
     }
 
+    // Retried I/O can change more objects, so loop until nothing is marked,
+    // then recheck the poll and epoll waiters against everything marked.
     Method (SKNT, 0, NotSerialized)
     {
-        If (SKCH)
+        If (SKCH || SKCB)
         {
-            While (SKCH)
+            Local3 = XTSC ()
+            Local0 = Zero // An untracked change: recheck everyone
+            Local1 = Zero // Objects marked by SKCG
+            While (SKCH || SKCB)
             {
+                Local2 = SKCB
+                If (SKCH)
+                {
+                    Local0 = One
+                    Local2 = Ones
+                }
+                Local1 |= Local2
                 SKCH = Zero
-                SKWK ()
+                SKCB = Zero
+                SKWK (Local2)
             }
-            PWAK (One)
+            PWAK (Local0, Local1)
+            Increment (SKNP)
+            SKNC += XTSC () - Local3
         }
     }
 
     Method (SKBK, 1, NotSerialized)
     {
+        XSTQ (Arg0 + TSSD, SKWD (Arg0))
         XSTQ (Arg0, SKWH)
         SKWH = Arg0
     }
@@ -10626,6 +10858,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             }
             If (!PCIN ()) { Return (Zero) }
             NVIN ()
+            GPIN ()
             Local2 = Zero
             If (FSIN () && !XBYT (Arg3))
             {
