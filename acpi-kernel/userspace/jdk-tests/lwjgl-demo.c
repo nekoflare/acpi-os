@@ -95,8 +95,7 @@ int main(void)
     if (wait_for_server()) { printf("FAIL Xvfb did not start\n"); return 1; }
 
     char *const java[] = {
-        // uname reports "ASL kernel", which LWJGL rejects as an unknown platform.
-        "/usr/lib/jvm/java-21-openjdk/bin/java", "-Dos.name=Linux",
+        "/usr/lib/jvm/java-21-openjdk/bin/java",
         "-Dorg.lwjgl.librarypath=/usr/lib/lwjgl",
         "-Dorg.lwjgl.util.Debug=true", "-cp", "/opt/lwjgl/*", "/tmp/lwjgl/LwjglDemo.java", "300",
         NULL,

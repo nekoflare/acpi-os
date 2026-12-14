@@ -1,0 +1,4 @@
+NAME="ASL kernel"
+PRETTY_NAME="ASL kernel 0.1.0"
+ID=asl
+VERSION_ID=0.1.0

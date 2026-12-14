@@ -2094,6 +2094,12 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // libraries). It goes into IA32_KERNEL_GS_BASE before dispatch, and the
     // ring-3 return's swapgs makes it the live GS base.
     Name (TSGS, 848)
+    // epoll_pwait and ppoll install a temporary signal mask, as Linux's
+    // TIF_RESTORE_SIGMASK: TSSM keeps the caller's mask while TSSF is set.
+    // A signal frame built meanwhile records TSSM, so sigreturn restores it;
+    // otherwise SGDL restores it before the task returns to user mode.
+    Name (TSSM, 856)
+    Name (TSSF, 864)
     Name (TSFX, 0x1000) // Page-aligned XSAVE or FXSAVE area
     Name (TSPR, 48) // Process record in the direct map, zero for native tasks
     Name (TSMB, 56) // Registered for MEMBARRIER_CMD_PRIVATE_EXPEDITED
@@ -2148,7 +2154,10 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Name (EXZR, Buffer (512) {})
     Name (USTA, Buffer (144) {}) // Linux x86-64 struct stat
     Name (UTSN, Buffer (390) {}) // Linux new_utsname, six 65-byte fields
-    Name (UTID, Package () {"ASL kernel", "localhost", "0.1.0", "AMLAOT", "x86_64"})
+    // Report Linux, which the kernel ABI is: installers and runtimes (glibc,
+    // LWJGL, install scripts) check uname for "Linux" and a modern release.
+    // The ASL identity is in /etc/os-release.
+    Name (UTID, Package () {"Linux", "localhost", "6.12.0", "#1 SMP AMLAOT", "x86_64"})
     // The Linux x86-64 user top: 47-bit addresses less the last page, so a
     // syscall at the very top never returns to a non-canonical address.
     Name (USTP, 0x00007FFFFFFFF000)
@@ -2693,7 +2702,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Local6 = USTP - USSZ - PGSZ
         If ((Local0 & ~7) || !(Local0 & 4) || (Local0 & 3) == 3 ||
             Local1 > Arg2 || Local3 > Arg2 - Local1 || Local3 > Local4 ||
-            Local2 < PGSZ || Local2 >= Local6 || Local4 > Local6 - Local2 ||
+            Local2 < UMMA || Local2 >= Local6 || Local4 > Local6 - Local2 ||
             ((Local2 ^ Local1) & (PGSZ - One)))
         {
             Return (Zero)
@@ -2733,6 +2742,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Name (ELIB, 0x7FC0000000) // Load base of the ELF interpreter (ld.so)
     Name (ELIP, Buffer (256) {}) // PT_INTERP path of the program being loaded
     Name (ELIL, Zero) // Its length without the terminator, zero for none
+    Name (ELER, Zero) // Errno for a failed ELLD, zero for ENOEXEC
 
     // Copy the PT_INTERP path at program header Arg1 of the image at Arg0
     // (Arg2 bytes long) into ELIP. Return zero if it is malformed.
@@ -2759,6 +2769,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Method (ELLD, 2, NotSerialized)
     {
         ELIL = Zero
+        ELER = Zero
         Local0 = ELIM (Arg0, Arg1, One)
         If (!Local0) { Return (Zero) }
         XSTQ (Arg0 + TSEN, Local0)
@@ -2769,8 +2780,16 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             Return (Local0)
         }
         Local1 = VWAL (VROT, XADR (ELIP), ELIL)
-        If (Local1 >= Zero - 4095) { Return (Zero) }
-        If (XVWD (Local1 + VNTY, Ones) == 4) { Return (Zero) }
+        If (Local1 >= Zero - 4095)
+        {
+            ELER = Local1 // Linux reports a missing interpreter as ENOENT.
+            Return (Zero)
+        }
+        If (XVWD (Local1 + VNTY, Ones) == 4)
+        {
+            ELER = Zero - 21 // EISDIR
+            Return (Zero)
+        }
         If (!VFEX (Local1)) { Return (Zero) }
         Local0 = ELIM (Arg0, Local1, Zero)
         If (!Local0) { Return (Zero) }
@@ -3646,6 +3665,22 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (Zero)
     }
 
+    // utimensat and friends. The ext4 driver keeps no writable timestamps,
+    // so succeed once the target exists (Bun's file writes set them).
+    // A null path means the file of dirfd Arg1 (futimens).
+    Method (SYUT, 4, NotSerialized)
+    {
+        If (Arg3 & ~0x1100) { Return (Zero - 22) } // AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH
+        If (!Arg2)
+        {
+            If (UFDL (Arg0, Arg1) || SSTD (Arg0, Arg1)) { Return (Zero) }
+            Return (Zero - 9)
+        }
+        Local0 = UPRS (Arg0, Arg2, Arg1, (Arg3 >> 7) & 2)
+        If (Local0 >= Zero - 4095) { Return (Local0) }
+        Return (Zero)
+    }
+
     Method (SYFS, 5, NotSerialized)
     {
         If (Arg4 & ~0x1100) { Return (Zero - 22) } // AT_EMPTY_PATH and AT_SYMLINK_NOFOLLOW
@@ -3730,7 +3765,52 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         {
             If (XVWD (Local0 + VNFO, Ones)) { EXSA (Local0, Local4) }
         }
+        If (SFKO) { Return (Zero) } // statx converts USTA itself.
         If (!UCOP (Arg0, Arg3, Local4, SizeOf (USTA))) { Return (Zero - 14) }
+        Return (Zero)
+    }
+
+    Name (SFKO, Zero) // SYFS leaves the result in USTA
+    Name (SYXB, Buffer (256) {}) // Linux struct statx
+
+    // Linux encodes dev_t as major bits 8-19 and 32-63, minor 0-7 and 20-31.
+    Method (SYXD, 1, NotSerialized)
+    {
+        Local0 = ((Arg0 >> 8) & 0xFFF) | ((Arg0 >> 32) & 0xFFFFF000)
+        Local1 = (Arg0 & 0xFF) | ((Arg0 >> 12) & 0xFFFFFF00)
+        Return (Local0 | (Local1 << 32))
+    }
+
+    // statx (dirfd Arg1, path Arg2, flags Arg3, mask Arg4, buffer Arg5): the
+    // basic stats from SYFS. AT_NO_AUTOMOUNT and the sync type are advisory.
+    Method (SYSX, 6, NotSerialized)
+    {
+        If ((Arg3 & ~0x7900) || (Arg3 & 0x6000) == 0x6000) { Return (Zero - 22) }
+        If (Arg4 & 0x80000000) { Return (Zero - 22) } // STATX__RESERVED
+        SFKO = One
+        Local0 = SYFS (Arg0, Arg1, Arg2, Zero, Arg3 & 0x1100)
+        SFKO = Zero
+        If (Local0) { Return (Local0) }
+        Local1 = XADR (USTA)
+        Local2 = XADR (SYXB)
+        XMOV (Local2, XADR (EXZR), SizeOf (SYXB))
+        Local3 = XVWD (Local1 + 24, Ones) // st_mode, st_uid
+        // stx_mask STATX_BASIC_STATS, stx_blksize
+        XSTQ (Local2, 0x7FF | ((XVWD (Local1 + 56, Ones) & 0xFFFFFFFF) << 32))
+        XSTQ (Local2 + 16, (XVWD (Local1 + 16, Ones) & 0xFFFFFFFF) | (Local3 & 0xFFFFFFFF00000000))
+        XSTQ (Local2 + 24, (XVWD (Local1 + 32, Ones) & 0xFFFFFFFF) | ((Local3 & 0xFFFF) << 32))
+        XSTQ (Local2 + 32, XVWD (Local1 + 8, Ones)) // ino
+        XSTQ (Local2 + 40, XVWD (Local1 + 48, Ones)) // size
+        XSTQ (Local2 + 48, XVWD (Local1 + 64, Ones)) // blocks
+        XSTQ (Local2 + 64, XVWD (Local1 + 72, Ones)) // atime
+        XSTQ (Local2 + 72, XVWD (Local1 + 80, Ones) & 0xFFFFFFFF)
+        XSTQ (Local2 + 96, XVWD (Local1 + 104, Ones)) // ctime
+        XSTQ (Local2 + 104, XVWD (Local1 + 112, Ones) & 0xFFFFFFFF)
+        XSTQ (Local2 + 112, XVWD (Local1 + 88, Ones)) // mtime
+        XSTQ (Local2 + 120, XVWD (Local1 + 96, Ones) & 0xFFFFFFFF)
+        XSTQ (Local2 + 128, SYXD (XVWD (Local1 + 40, Ones))) // rdev
+        XSTQ (Local2 + 136, SYXD (XVWD (Local1, Ones))) // dev
+        If (!UCOP (Arg0, Arg5, Local2, SizeOf (SYXB))) { Return (Zero - 14) }
         Return (Zero)
     }
 
@@ -4192,7 +4272,8 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (Local3)
         {
             If (Local2 & (PGSZ - One)) { Return (Zero - 22) }
-            If (Local2 < PGSZ || Local2 > Local1 - Local0) { Return (Zero - 12) }
+            If (Local2 < UMMA) { Return (Zero - 1) } // EPERM, as below vm.mmap_min_addr
+            If (Local2 > Local1 - Local0) { Return (Zero - 12) }
             If (Local3 == 0x100000)
             {
                 // MAP_FIXED_NOREPLACE
@@ -4208,7 +4289,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         {
             // Honour a free hint, otherwise search downwards from the stack.
             Local2 = (Local2 + PGSZ - One) & ~(PGSZ - One)
-            If (Local2 < PGSZ || Local2 > Local1 - Local0 ||
+            If (Local2 < UMMA || Local2 > Local1 - Local0 ||
                 !UGAP (Arg0, Local2, Local2 + Local0))
             {
                 Local2 = UFND (Arg0, Local0)
@@ -4227,6 +4308,11 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (XVWD (Local0 + 16, Ones) > Arg1) { Return (Zero) }
         Return (One)
     }
+
+    // Linux's vm.mmap_min_addr (/proc/sys/vm/mmap_min_addr): no user mapping
+    // starts below it, so null-pointer-relative accesses always fault. Bun's
+    // ahead-of-time compiled code refuses to run without that guarantee.
+    Name (UMMA, 0x10000)
 
     // Mappings without a usable hint grow down from the stack through this
     // zone. Hinted placements, such as a JVM heap, sit far below it.
@@ -4250,7 +4336,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         }
         If (Local1 >= UMLO + Arg1 && UGAP (Arg0, Local1 - Arg1, Local1)) { Return (Local1 - Arg1) }
         Local1 = USTP - USSZ - PGSZ
-        Local2 = PGSZ // Everything below this is mapped or excluded
+        Local2 = UMMA // Everything below this is mapped or excluded
         Local3 = Zero // Highest fit so far
         Local0 = XVWD (TGRL (Arg0) + TSUL, Ones)
         While (Local0)
@@ -4620,7 +4706,8 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Else
         {
             Local6 = XVWD (Arg1 + 7 * 8, Ones) // New address
-            If ((Local6 & (PGSZ - One)) || Local6 < PGSZ || Local6 > Local4 - Local2 ||
+            If (Local6 < UMMA && !(Local6 & (PGSZ - One))) { Return (Zero - 1) } // EPERM
+            If ((Local6 & (PGSZ - One)) || Local6 < UMMA || Local6 > Local4 - Local2 ||
                 (Local6 < Local0 + Local1 && Local6 + Local2 > Local0)) { Return (Zero - 22) }
             Local7 = UCUT (Arg0, Local6, Local6 + Local2)
             If (Local7) { Return (Local7) }
@@ -6083,6 +6170,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         XSTQ (Local1 + TSCR, Local2)
         Local3 = ELLD (Local1, Local5)
         Local4 = Zero - 8 // ENOEXEC
+        If (ELER) { Local4 = ELER }
         If (Local3) { Local4 = EXST (Arg0, Local1, Arg2, Arg3, SBCT) }
         If (Local4)
         {
@@ -6091,7 +6179,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         }
 
         PCEX (XVWD (Arg0 + TSPR, Ones), Local1,
-            XVWD (Local0 + VNNA, Ones), XVWD (Local0 + VNNL, Ones))
+            XVWD (Local0 + VNNA, Ones), XVWD (Local0 + VNNL, Ones), EXRP)
         XSTQ (XVWD (Arg0 + TSPR, Ones) + PRXV, Local0)
         // Commit only after the image and arguments have been copied.
         VFRE (Arg0)
@@ -6601,7 +6689,11 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
 
     Method (SYPP, 2, NotSerialized)
     {
-        If (XVWD (Arg1 + 5 * 8, Ones)) { Return (Zero - 38) } // R10, signal mask
+        If (XVWD (Arg1 + 5 * 8, Ones)) // R10 signal mask, R8 its size
+        {
+            Local0 = SGTM (Arg0, XVWD (Arg1 + 5 * 8, Ones), XVWD (Arg1 + 7 * 8, Ones))
+            If (Local0) { Return (Local0) }
+        }
         Local0 = XVWD (Arg1 + 12 * 8, Ones)
         Local1 = Ones
         If (Local0)
@@ -6813,13 +6905,15 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (EPSN (Arg0, Local0, Arg2, Arg3, Zero))
     }
 
-    // epoll_wait and epoll_pwait without a signal mask; R10 is the timeout
-    // in milliseconds, negative for an indefinite wait.
+    // epoll_wait and epoll_pwait; R10 is the timeout in milliseconds,
+    // negative for an indefinite wait. epoll_pwait's R8 and R9 are a signal
+    // mask for the wait and its size.
     Method (EPWT, 2, NotSerialized)
     {
-        If (XVWD (Arg1 + 14 * 8, Ones) == 281 && XVWD (Arg1 + 7 * 8, Ones)) // R8, signal mask
+        If (XVWD (Arg1 + 14 * 8, Ones) == 281 && XVWD (Arg1 + 7 * 8, Ones))
         {
-            Return (Zero - 38)
+            Local0 = SGTM (Arg0, XVWD (Arg1 + 7 * 8, Ones), XVWD (Arg1 + 6 * 8, Ones))
+            If (Local0) { Return (Local0) }
         }
         Local0 = XVWD (Arg1 + 5 * 8, Ones) & 0xFFFFFFFF
         Local1 = Ones
@@ -7008,6 +7102,33 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Name (SKNP, Zero)
     Name (SKNC, Zero)
 
+    // The terminal emulator resized slave Arg1: send SIGWINCH to every
+    // process with it on stdin, stdout or stderr. Without process groups this
+    // stands in for the foreground group; SIGWINCH is ignored by default.
+    Method (STWN, 2, NotSerialized)
+    {
+        Local0 = PRHD
+        While (Local0)
+        {
+            Local1 = TGLV (XVWD (Local0 + PRTK, Ones))
+            If (Local1)
+            {
+                Local2 = Zero
+                While (Local2 < 3)
+                {
+                    If (UFDL (Local1, Local2) == Arg1)
+                    {
+                        SGQI (Local1, 28, 0x80, Zero) // SI_KERNEL
+                        If (Local1 != Arg0 && SGPN (Local1)) { SGWK (Local1) }
+                        Break
+                    }
+                    Increment (Local2)
+                }
+            }
+            Local0 = XVWD (Local0, Ones)
+        }
+    }
+
     // The terminal emulator handles input editing on the master side.
     Method (STIO, 4, NotSerialized)
     {
@@ -7057,7 +7178,9 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         }
         If (Arg2 == 0x5414 && Local0 == One) // TIOCSWINSZ
         {
+            Local3 = XVWD (Local2 + STWS, Ones)
             If (!UCPY (Arg0, Local2 + STWS, Arg3, 8)) { Return (Zero - 14) }
+            If (XVWD (Local2 + STWS, Ones) != Local3) { STWN (Arg0, Local2) }
             Return (Zero)
         }
         Return (Zero - 25)
@@ -8255,6 +8378,30 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (Zero)
     }
 
+    // Install the temporary signal mask whose user address is Arg1 (Arg2 is
+    // sigsetsize) until SGDL or a signal frame restores the caller's mask.
+    // Return zero, or an errno; EINTR when a signal it unblocks is pending.
+    Method (SGTM, 3, NotSerialized)
+    {
+        If (Arg2 != 8) { Return (Zero - 22) }
+        If (!UCPY (Arg0, XADR (SGBF), Arg1, 8)) { Return (Zero - 14) }
+        If (!XVWD (Arg0 + TSSF, Ones))
+        {
+            XSTQ (Arg0 + TSSM, XVWD (Arg0 + TSMA, Ones))
+            XSTQ (Arg0 + TSSF, One)
+        }
+        XSTQ (Arg0 + TSMA, XVWD (XADR (SGBF), Ones) & ~SGUM)
+        If (SGPN (Arg0)) { Return (Zero - 4) }
+        Return (Zero)
+    }
+
+    // The mask a signal frame saves: the caller's while a temporary one is set.
+    Method (SGOM, 1, NotSerialized)
+    {
+        If (XVWD (Arg0 + TSSF, Ones)) { Return (XVWD (Arg0 + TSSM, Ones)) }
+        Return (XVWD (Arg0 + TSMA, Ones))
+    }
+
     Method (SGMS, 5, NotSerialized)
     {
         If (Arg4 != 8 || (Arg2 && Arg1 > 2)) { Return (Zero - 22) }
@@ -8412,7 +8559,19 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     }
 
     // Return a signal number if dispatch should terminate the process.
+    // A temporary mask that no signal frame took over ends here.
     Method (SGDL, 2, NotSerialized)
+    {
+        Local0 = SGDI (Arg0, Arg1)
+        If (XVWD (Arg0 + TSSF, Ones))
+        {
+            XSTQ (Arg0 + TSMA, XVWD (Arg0 + TSSM, Ones))
+            XSTQ (Arg0 + TSSF, Zero)
+        }
+        Return (Local0)
+    }
+
+    Method (SGDI, 2, NotSerialized)
     {
         Local7 = XVWD (Arg0 + TSOR, Ones)
         XSTQ (Arg0 + TSOR, Zero)
@@ -8595,10 +8754,10 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Local4 = XVWD (Arg0 + TSMA, Ones)
         XSTQ (Local2 + 48 + 19 * 8, XVWD (Arg0 + TSTE + 8, Ones)) // err
         XSTQ (Local2 + 48 + 20 * 8, XVWD (Arg0 + TSTE, Ones)) // trapno
-        XSTQ (Local2 + 48 + 21 * 8, Local4) // oldmask
+        XSTQ (Local2 + 48 + 21 * 8, SGOM (Arg0)) // oldmask
         XSTQ (Local2 + 48 + 22 * 8, XVWD (Arg0 + TSTE + 16, Ones)) // cr2
         XSTQ (Local2 + 48 + 23 * 8, Local0) // fpstate
-        XSTQ (Local2 + 304, Local4)
+        XSTQ (Local2 + 304, SGOM (Arg0))
         Local5 = Arg0 + TSSI + (Arg2 - One) * 16
         Local6 = XVWD (Local5, Ones)
         XSTQ (Local2 + 312, Arg2)
@@ -8618,6 +8777,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Local7 = XVWD (Arg3 + 8, Ones)
         If (!(Local7 & 0x40000000)) { Local4 |= One << (Arg2 - One) } // SA_NODEFER
         XSTQ (Arg0 + TSMA, (Local4 | XVWD (Arg3 + 24, Ones)) & ~SGUM)
+        XSTQ (Arg0 + TSSF, Zero) // sigreturn restores the caller's mask.
         If (Local7 & 0x80000000) { XMOV (Arg3, XADR (EXZR), 32) } // SA_RESETHAND
         SGFI (Arg0, Arg0 + TSFX)
         Return (One)
@@ -9084,7 +9244,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // Diagnostics: with NSYV One, log every failing syscall (except EAGAIN,
     // EINTR, ETIMEDOUT, EINPROGRESS) once per (process, number, second
     // argument, errno), not only unsupported ones.
-    Name (NSYV, Zero)
+    Name (NSYV, One) // TEMP: tracing Claude Code startup
     Name (NSYT, Buffer (8192) {}) // 1024 hashed keys, open addressing
 
     Method (NSYD, 1, NotSerialized)
@@ -9119,7 +9279,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         }
         // openat, mkdirat, newfstatat, unlinkat, readlinkat, faccessat, statx, faccessat2
         If (Arg1 == 257 || Arg1 == 258 || Arg1 == 262 || Arg1 == 263 || Arg1 == 267 ||
-            Arg1 == 269 || Arg1 == 332 || Arg1 == 439)
+            Arg1 == 269 || Arg1 == 332 || Arg1 == 439 || Arg1 == 280 || Arg1 == 261)
         {
             Return (XVWD (Arg0 + 9 * 8, Ones))
         }
@@ -10025,6 +10185,40 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             Local3 = SYFS (Arg0, Local2 & 0xFFFFFFFF, XVWD (Local0 + 9 * 8, Ones),
                 XVWD (Local0 + 12 * 8, Ones), XVWD (Local0 + 5 * 8, Ones))
         }
+        ElseIf (Local1 == 332) // statx
+        {
+            Local3 = SYSX (Arg0, Local2 & 0xFFFFFFFF, XVWD (Local0 + 9 * 8, Ones),
+                XVWD (Local0 + 12 * 8, Ones) & 0xFFFFFFFF, XVWD (Local0 + 5 * 8, Ones) & 0xFFFFFFFF,
+                XVWD (Local0 + 7 * 8, Ones))
+        }
+        ElseIf (Local1 == 98) // getrusage: no resource accounting, all zero
+        {
+            Local3 = Zero - 22
+            Local4 = Local2 & 0xFFFFFFFF
+            If (Local4 == Zero || Local4 == One || Local4 == 0xFFFFFFFF)
+            {
+                Local3 = Zero
+                If (!UCOP (Arg0, XVWD (Local0 + 9 * 8, Ones), XADR (WRUS), SizeOf (WRUS)))
+                {
+                    Local3 = Zero - 14
+                }
+            }
+        }
+        ElseIf (Local1 == 280) // utimensat: timestamps are not stored, check the target
+        {
+            Local3 = SYUT (Arg0, Local2 & 0xFFFFFFFF, XVWD (Local0 + 9 * 8, Ones),
+                XVWD (Local0 + 5 * 8, Ones) & 0xFFFFFFFF)
+        }
+        ElseIf (Local1 == 261) // futimesat
+        {
+            Local3 = SYUT (Arg0, Local2 & 0xFFFFFFFF, XVWD (Local0 + 9 * 8, Ones), Zero)
+            If (!XVWD (Local0 + 9 * 8, Ones)) { Local3 = Zero - 14 }
+        }
+        ElseIf (Local1 == 235 || Local1 == 132) // utimes, utime
+        {
+            Local3 = SYUT (Arg0, 0xFFFFFF9C, Local2, Zero)
+            If (!Local2) { Local3 = Zero - 14 }
+        }
         ElseIf (Local1 == 269) // faccessat
         {
             Local3 = SYAC (Arg0, Local2, XVWD (Local0 + 9 * 8, Ones),
@@ -10214,7 +10408,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         {
             While (Local4 < 15 && XBYT (Local2 + Local4)) { Increment (Local4) }
         }
-        PCEX (XVWD (Local0 + TSPR, Ones), Local0, Local2, Local4)
+        PCEX (XVWD (Local0 + TSPR, Ones), Local0, Local2, Local4, Local3)
         SFRM (Local0, Local1, Zero, Local3)
         XSTQ (Local0 + TSSS, Local3)
         SQAP (Local0)

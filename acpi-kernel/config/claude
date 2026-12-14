@@ -1,0 +1,8 @@
+#!/bin/sh
+# Claude Code's musl build (scripts/fetch-claude-code.sh). The disk image
+# owns /opt/claude-code, so the self-updater and install checks stay off.
+export DISABLE_AUTOUPDATER=1
+export DISABLE_INSTALLATION_CHECKS=1
+# Fullscreen (alternate screen) renderer, as on the host.
+export CLAUDE_CODE_NO_FLICKER=${CLAUDE_CODE_NO_FLICKER-1}
+exec /opt/claude-code/claude "$@"

@@ -238,6 +238,7 @@ def boot(serial_path, qemu_log, qemu_command):
                                 process, deadline,
                                 lambda: (b"fastfetch " in (output := serial_path.read_bytes())
                                          and b"ASL kernel 0.1.0" in output
+                                         and b"6.12.0" in output
                                          and re.search(rb"(?:\x1b\[[0-9;]*m)*root(?:\x1b\[[0-9;]*m)*@(?:\x1b\[[0-9;]*m)*localhost", output)
                                          and re.search(rb"Shell[^\n]*: (?:\x1b\[[0-9;]*m)*bash\b", output)
                                          and re.search(rb"CPU[^\n]*: (?:\x1b\[[0-9;]*m)*[A-Za-z0-9]", output)

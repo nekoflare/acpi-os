@@ -213,7 +213,10 @@ XORG_CLANG_FILES := lib/clang/23=$(XORG_BUILD)/clang-resource usr/include=$(XORG
 XORG_PCI_IDS := usr/share/hwdata/pci.ids=$(XORG_BUILD)/pci.ids
 # Shared musl: libc.so is also the dynamic linker that PT_INTERP names.
 XORG_MUSL_SHARED := $(XORG_BUILD)/musl-shared/lib/libc.so
-XORG_DYNAMIC_FILES := lib/ld-musl-x86_64.so.1=$(XORG_MUSL_SHARED) bin/hello-dynamic=$(XORG_BUILD)/hello-dynamic
+# Alpine's libc.musl name marks the system as musl to installers such as
+# Claude Code's, which then fetch their musl builds instead of glibc ones.
+XORG_DYNAMIC_FILES := lib/ld-musl-x86_64.so.1=$(XORG_MUSL_SHARED) bin/hello-dynamic=$(XORG_BUILD)/hello-dynamic \
+	'lib/libc.musl-x86_64.so.1->ld-musl-x86_64.so.1'
 XORG_LITE_XL_DATA := usr/share/lite-xl=$(XORG_BUILD)/lite-xl-data
 # OpenJDK 21 (Server VM, plus Zero as `java -zero`). The desktop PATH is
 # /bin, so the tools are linked there. libasound is only for javax.sound.
@@ -255,6 +258,11 @@ XORG_MINECRAFT_DEPS := $(XORG_MINECRAFT)/.fetched config/minecraft config/minecr
 XORG_MINECRAFT_FILES := opt/minecraft/client.jar=$(XORG_MINECRAFT)/client.jar \
 	opt/minecraft/libraries=$(XORG_MINECRAFT)/libraries opt/minecraft/assets=$(XORG_MINECRAFT)/assets \
 	bin/minecraft=config/minecraft bin/minecraft-login=config/minecraft-login
+# Claude Code's native musl build in /opt/claude-code (scripts/fetch-claude-code.sh),
+# started by `claude`.
+XORG_CLAUDE := $(abspath ../target/claude-code)
+XORG_CLAUDE_DEPS := $(XORG_CLAUDE)/.fetched config/claude
+XORG_CLAUDE_FILES := opt/claude-code/claude=$(XORG_CLAUDE)/claude bin/claude=config/claude
 # TLS (NETPLAN C1, C2): shared OpenSSL, zlib and libcurl, openssl, curl and Mozilla's
 # CA bundle in /etc/ssl, which the kernel merges with the bootstrap /etc.
 XORG_TLS_LIBS := openssl:libssl.so.3 openssl:libcrypto.so.3 zlib-shared:libz.so.1 curl:libcurl.so.4
@@ -315,6 +323,10 @@ $(XORG_LWJGL_JARS)/.fetched: scripts/fetch-lwjgl.sh
 
 $(XORG_MINECRAFT)/.fetched: scripts/fetch-minecraft.sh
 	scripts/fetch-minecraft.sh $(XORG_MINECRAFT)
+	touch $@
+
+$(XORG_CLAUDE)/.fetched: scripts/fetch-claude-code.sh
+	scripts/fetch-claude-code.sh $(XORG_CLAUDE)
 	touch $@
 
 $(XORG_ALPINE)/.fetched: scripts/fetch-alpine-firefox.py
@@ -429,9 +441,9 @@ $(XORG_BUILD)/hello-dynamic: userspace/hello-dynamic.c $(XORG_MUSL_SHARED)
 		"$$(gcc -print-libgcc-file-name)" "$(XORG_BUILD)/musl-shared/lib/crtn.o" -o $@
 
 $(XORG_DISK): scripts/pack-xorg-disk.sh $(XORG_DESKTOP_BUILD)/kernel.elf $(LIMINE_DIR)/BOOTX64.EFI \
-	$(XORG_DISK_CONFIG) $(XORG_APPS) $(XORG_BUILD)/uacpi-tests config/uacpi-run-tests config/bashrc $(XORG_BUILD)/python-lib $(XORG_BUILD)/lite-xl-data $(XORG_BUILD)/openjdk $(XORG_BUILD)/libasound.so.2 $(BASH_BUILD)/bash.elf $(XORG_BUILD)/git-upload-pack $(XORG_BUILD)/git-template-description $(XORG_DATA) $(XORG_BUILD)/magic.mgc $(XORG_BUILD)/XCalc.ad $(XORG_BUILD)/clang-resource $(XORG_BUILD)/libc-include $(XORG_BUILD)/musl-runtime config/clang.cfg config/pthread-test.c $(XORG_BUILD)/pci.ids config/picom.conf config/lua-test.lua config/sqlite3-test.sh config/acpi-example.asl config/python-test.py config/python-static-modules.txt $(XORG_WALLPAPER) $(XORG_WALLPAPER_CREDIT) $(XORG_TERMINFO) $(XORG_FS_TOOLS) $(XORG_LS) $(XORG_FONT) $(addprefix $(XORG_BUILD)/,$(XORG_DEJAVU_FONTS)) $(XORG_MUSL_SHARED) $(XORG_BUILD)/hello-dynamic $(XORG_GL_DEPS) $(XORG_LWJGL_DEPS) $(XORG_MINECRAFT_DEPS) $(XORG_TLS_DEPS) $(XORG_NETSURF_DEPS) $(XORG_ALPINE_DEPS) catflare.gif Makefile
+	$(XORG_DISK_CONFIG) $(XORG_APPS) $(XORG_BUILD)/uacpi-tests config/uacpi-run-tests config/bashrc $(XORG_BUILD)/python-lib $(XORG_BUILD)/lite-xl-data $(XORG_BUILD)/openjdk $(XORG_BUILD)/libasound.so.2 $(BASH_BUILD)/bash.elf $(XORG_BUILD)/git-upload-pack $(XORG_BUILD)/git-template-description $(XORG_DATA) $(XORG_BUILD)/magic.mgc $(XORG_BUILD)/XCalc.ad $(XORG_BUILD)/clang-resource $(XORG_BUILD)/libc-include $(XORG_BUILD)/musl-runtime config/clang.cfg config/pthread-test.c $(XORG_BUILD)/pci.ids config/picom.conf config/lua-test.lua config/sqlite3-test.sh config/acpi-example.asl config/python-test.py config/python-static-modules.txt $(XORG_WALLPAPER) $(XORG_WALLPAPER_CREDIT) $(XORG_TERMINFO) $(XORG_FS_TOOLS) $(XORG_LS) $(XORG_FONT) $(addprefix $(XORG_BUILD)/,$(XORG_DEJAVU_FONTS)) $(XORG_MUSL_SHARED) $(XORG_BUILD)/hello-dynamic $(XORG_GL_DEPS) $(XORG_LWJGL_DEPS) $(XORG_MINECRAFT_DEPS) $(XORG_CLAUDE_DEPS) $(XORG_TLS_DEPS) $(XORG_NETSURF_DEPS) $(XORG_ALPINE_DEPS) catflare.gif Makefile
 	sh $< "$@" "$(XORG_DESKTOP_BUILD)/kernel.elf" "$(LIMINE_DIR)/BOOTX64.EFI" \
-		"$(XORG_DISK_CONFIG)" $(call guest_bins,$(XORG_APPS)) $(XORG_BASH) $(XORG_DATA) $(XORG_PICOM_CONFIG) $(XORG_CONKY_CONFIG) .bashrc=config/bashrc $(XORG_LUA_TEST) $(XORG_IASL_EXAMPLE) $(XORG_UACPI_TESTS) bin/uacpi-run-tests=config/uacpi-run-tests bin/sqlite3-test=config/sqlite3-test.sh $(XORG_PYTHON_LIB) $(XORG_PYTHON_TEST) $(XORG_PYTHON_MARKER) $(XORG_FILE_MAGIC) $(XORG_XCALC_APPDEFAULTS) $(XORG_CLANG_FILES) $(XORG_DYNAMIC_FILES) $(XORG_PCI_IDS) $(XORG_LITE_XL_DATA) $(XORG_JDK_FILES) $(XORG_GL_FILES) $(XORG_LWJGL_FILES) $(XORG_MINECRAFT_FILES) $(XORG_TLS_FILES) $(XORG_NETSURF_FILES) $(XORG_ALPINE_FILES) $(XORG_WALLPAPER_FILES) usr/libexec/git-core/git-upload-pack=$(XORG_BUILD)/git-upload-pack usr/share/git-core/templates/description=$(XORG_BUILD)/git-template-description usr/share/terminfo/s/st-256color=$(XORG_TERMINFO) \
+		"$(XORG_DISK_CONFIG)" $(call guest_bins,$(XORG_APPS)) $(XORG_BASH) $(XORG_DATA) $(XORG_PICOM_CONFIG) $(XORG_CONKY_CONFIG) .bashrc=config/bashrc $(XORG_LUA_TEST) $(XORG_IASL_EXAMPLE) $(XORG_UACPI_TESTS) bin/uacpi-run-tests=config/uacpi-run-tests bin/sqlite3-test=config/sqlite3-test.sh $(XORG_PYTHON_LIB) $(XORG_PYTHON_TEST) $(XORG_PYTHON_MARKER) $(XORG_FILE_MAGIC) $(XORG_XCALC_APPDEFAULTS) $(XORG_CLANG_FILES) $(XORG_DYNAMIC_FILES) $(XORG_PCI_IDS) $(XORG_LITE_XL_DATA) $(XORG_JDK_FILES) $(XORG_GL_FILES) $(XORG_LWJGL_FILES) $(XORG_MINECRAFT_FILES) $(XORG_CLAUDE_FILES) $(XORG_TLS_FILES) $(XORG_NETSURF_FILES) $(XORG_ALPINE_FILES) $(XORG_WALLPAPER_FILES) usr/libexec/git-core/git-upload-pack=$(XORG_BUILD)/git-upload-pack usr/share/git-core/templates/description=$(XORG_BUILD)/git-template-description usr/share/terminfo/s/st-256color=$(XORG_TERMINFO) \
 		bin/ls=$(XORG_LS) $(foreach cmd,$(XORG_FS_COMMANDS),bin/$(cmd)=$(XORG_FS_TOOLS)) \
 		fonts/dwm-font.ttf="$(XORG_FONT)" $(XORG_FONT_FILES) catflare.gif=catflare.gif
 

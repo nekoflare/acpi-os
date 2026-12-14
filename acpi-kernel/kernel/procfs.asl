@@ -6,6 +6,7 @@
     Name (PCMT, Buffer (4048) {})
     Name (PCML, Zero)
     Name (SYMT, Buffer (64) {})
+    Name (PCMA, Buffer () {"65536\n"}) // /proc/sys/vm/mmap_min_addr, UMMA
     Name (VNPR, 368) // Procfs entry kind
     Name (VNPD, 376) // Process record for live PID entries
     Name (PRND, 64)
@@ -119,6 +120,15 @@
         {
             Return (Zero)
         }
+        // Bun reads mmap_min_addr before running ahead-of-time compiled code.
+        Local0 = PCNO (PCRT, "sys", 4, One)
+        If (!Local0) { Return (Zero) }
+        Local0 = PCNO (Local0, "vm", 4, One)
+        If (!Local0) { Return (Zero) }
+        Local0 = PCNO (Local0, "mmap_min_addr", 8, One)
+        If (!Local0) { Return (Zero) }
+        XSTQ (Local0 + VNDA, XADR (PCMA))
+        XSTQ (Local0 + VNSZ, SizeOf (PCMA) - One)
         Local0 = PCNO (PCRT, "cpuinfo", 8, One)
         If (!Local0) { Return (Zero) }
         Local2 = VALL (XCPU () * PGSZ, WRIT)
@@ -188,7 +198,10 @@
     }
 
     // Capture argv from the freshly constructed stack before entering user mode.
-    Method (PCEX, 4, NotSerialized)
+    // Arg4 is the initial user stack pointer (argc, then argv). execve puts
+    // its strings at the top and the vectors below them, so either can span
+    // several pages: translate every access through task Arg1's page tables.
+    Method (PCEX, 5, NotSerialized)
     {
         Local0 = Arg0 + PRNM
         Local1 = Zero
@@ -202,22 +215,30 @@
         XSTB (Local0 + Local1, Zero)
         XSTQ (Arg0 + PRNL, Local1)
 
-        Local0 = UPHY (Arg1, USTP - PGSZ, Zero)
-        Local1 = XVWD (Local0, Ones)
         Local2 = Zero
-        Local3 = Zero
-        While (Local3 < Local1 && Local2 < PGSZ - PRCM - 48)
+        Local0 = UPHY (Arg1, Arg4, Zero)
+        If (Local0)
         {
-            Local4 = XVWD (Local0 + 8 + Local3 * 8, Ones) - (USTP - PGSZ)
-            While (Local4 < PGSZ && Local2 < PGSZ - PRCM - 48)
+            Local1 = XVWD (Local0, Ones) // argc
+            Local3 = Zero
+            While (Local3 < Local1 && Local2 < PGSZ - PRCM - 48)
             {
-                Local5 = XBYT (Local0 + Local4)
-                XSTB (Arg0 + PRCM + Local2, Local5)
-                Increment (Local2)
-                Increment (Local4)
-                If (!Local5) { Break }
+                Local0 = UPHY (Arg1, Arg4 + 8 + Local3 * 8, Zero)
+                If (!Local0) { Break }
+                Local4 = XVWD (Local0, Ones)
+                While (Local2 < PGSZ - PRCM - 48)
+                {
+                    Local0 = UPHY (Arg1, Local4, Zero)
+                    If (!Local0) { Break }
+                    Local5 = XBYT (Local0)
+                    XSTB (Arg0 + PRCM + Local2, Local5)
+                    Increment (Local2)
+                    Increment (Local4)
+                    If (!Local5) { Break }
+                }
+                If (!Local0) { Break }
+                Increment (Local3)
             }
-            Increment (Local3)
         }
         XSTQ (Arg0 + PRCL, Local2)
     }
@@ -731,9 +752,43 @@
         Return (Local0)
     }
 
+    Name (PFRB, Buffer (32) {})
+
     Method (PCRL, 5, NotSerialized)
     {
         If (!Arg4) { Return (Zero - 22) }
+        // readlink("/proc/self/fd/<n>"): the path of fd n's file. Bun's
+        // realpath opens with O_PATH and reads this link back.
+        Local0 = PFDN (Arg0, Arg2)
+        If (Local0 != Ones)
+        {
+            Local1 = UFDL (Arg0, Local0)
+            Local2 = XADR (PFRB)
+            If (!Local1)
+            {
+                If (!SSTD (Arg0, Local0)) { Return (Zero - 2) }
+                Local3 = PCAT (Local2, "/dev/console")
+            }
+            ElseIf (XVWD (Local1 + SKPI, Ones))
+            {
+                Local3 = PCAT (Local2, "pipe:[")
+                Local3 = PCAT (CDEC (Local3, (Local1 >> 12) & 0xFFFFFF), "]")
+            }
+            Else
+            {
+                Local3 = VPTH (XVWD (Local1, Ones))
+                If (Local3 < Zero - 4095)
+                {
+                    Local2 = Local3
+                    Local3 = XADR (UPTH) + SizeOf (UPTH) - One
+                }
+                Else { Local3 = PCAT (Local2, "anon_inode:[file]") }
+            }
+            Local3 -= Local2
+            If (Local3 > Arg4) { Local3 = Arg4 }
+            If (!UCOP (Arg0, Arg3, Local2, Local3)) { Return (Zero - 14) }
+            Return (Local3)
+        }
         Local0 = UPRS (Arg0, Arg2, Arg1, 2)
         If (Local0 >= Zero - 4095) { Return (Local0) }
         If (Local0 == PCSL)
