@@ -7,6 +7,9 @@
     Name (PCML, Zero)
     Name (SYMT, Buffer (64) {})
     Name (PCMA, Buffer () {"65536\n"}) // /proc/sys/vm/mmap_min_addr, UMMA
+    Name (PCOC, Buffer () {"0\n"}) // /proc/sys/vm/overcommit_memory: heuristic
+    // /proc/version, matching UTID's uname release and version.
+    Name (PCVR, Buffer () {"Linux version 6.12.0 (root@localhost) (AMLAOT) #1 SMP AMLAOT\n"})
     Name (VNPR, 368) // Procfs entry kind
     Name (VNPD, 376) // Process record for live PID entries
     Name (PRND, 64)
@@ -125,10 +128,18 @@
         If (!Local0) { Return (Zero) }
         Local0 = PCNO (Local0, "vm", 4, One)
         If (!Local0) { Return (Zero) }
-        Local0 = PCNO (Local0, "mmap_min_addr", 8, One)
+        Local1 = PCNO (Local0, "mmap_min_addr", 8, One)
+        If (!Local1) { Return (Zero) }
+        XSTQ (Local1 + VNDA, XADR (PCMA))
+        XSTQ (Local1 + VNSZ, SizeOf (PCMA) - One)
+        Local1 = PCNO (Local0, "overcommit_memory", 8, One)
+        If (!Local1) { Return (Zero) }
+        XSTQ (Local1 + VNDA, XADR (PCOC))
+        XSTQ (Local1 + VNSZ, SizeOf (PCOC) - One)
+        Local0 = PCNO (PCRT, "version", 8, One)
         If (!Local0) { Return (Zero) }
-        XSTQ (Local0 + VNDA, XADR (PCMA))
-        XSTQ (Local0 + VNSZ, SizeOf (PCMA) - One)
+        XSTQ (Local0 + VNDA, XADR (PCVR))
+        XSTQ (Local0 + VNSZ, SizeOf (PCVR) - One)
         Local0 = PCNO (PCRT, "cpuinfo", 8, One)
         If (!Local0) { Return (Zero) }
         Local2 = VALL (XCPU () * PGSZ, WRIT)

@@ -2974,6 +2974,19 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (!Local1) { Return (Zero - 2) } // ENOENT
         If (Local1 == SizeOf (UPTH)) { Return (Zero - 36) } // ENAMETOOLONG
         Local2 = VROT
+        // "/proc/self/fd/<n>/rest": fd n's file stands in for the link, as
+        // on Linux (Claude Code creates directories under an O_PATH fd).
+        // The bare link itself is handled by open and readlink.
+        Local4 = PFDK (Arg0, Local0, Local1)
+        If (Local4 != Ones && PFDL < Local1)
+        {
+            Local3 = UFDL (Arg0, Local4)
+            If (!Local3) { Return (Zero - 2) }
+            Local2 = XVWD (Local3, Ones)
+            If (SKLK (Local2)) { Return (Zero - 20) }
+            Local0 += PFDL
+            Local1 -= PFDL
+        }
         If (XBYT (Local0) != 0x2F)
         {
             If ((Arg2 & 0xFFFFFFFF) == 0xFFFFFF9C) { Local2 = VCWD (Arg0) }
@@ -3279,9 +3292,66 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     }
 
     Name (PFDB, Buffer (48) {})
+    Name (PFDL, Zero) // Length of the prefix PFDK matched
 
-    // Is task Arg0's path Arg1 "/proc/self/fd/<n>" or "/proc/<own pid>/fd/<n>"?
-    // Returns n, or Ones.
+    // Does the Arg2-byte kernel path at Arg1 start with "/proc/self/fd/<n>"
+    // or "/proc/<task Arg0's pid>/fd/<n>", followed by "/" or its end?
+    // Returns n and sets PFDL to the prefix length, or returns Ones.
+    Method (PFDK, 3, NotSerialized)
+    {
+        // "/proc/"
+        If (Arg2 < 15) { Return (Ones) }
+        If (XBYT (Arg1) != 0x2F || XBYT (Arg1 + 1) != 0x70 || XBYT (Arg1 + 2) != 0x72 ||
+            XBYT (Arg1 + 3) != 0x6F || XBYT (Arg1 + 4) != 0x63 || XBYT (Arg1 + 5) != 0x2F)
+        {
+            Return (Ones)
+        }
+        Local1 = 6
+        If (XBYT (Arg1 + 6) == 0x73) // "self"
+        {
+            If (XBYT (Arg1 + 7) != 0x65 || XBYT (Arg1 + 8) != 0x6C || XBYT (Arg1 + 9) != 0x66)
+            {
+                Return (Ones)
+            }
+            Local1 = 10
+        }
+        Else
+        {
+            Local3 = Zero
+            While (Local1 < Arg2 && XBYT (Arg1 + Local1) >= 0x30 && XBYT (Arg1 + Local1) <= 0x39)
+            {
+                Local3 = Local3 * 10 + XBYT (Arg1 + Local1) - 0x30
+                Increment (Local1)
+            }
+            If (Local1 == 6 || Local3 != SKPD (Arg0)) { Return (Ones) }
+        }
+        // "/fd/"
+        If (Local1 + 4 >= Arg2) { Return (Ones) }
+        If (XBYT (Arg1 + Local1) != 0x2F || XBYT (Arg1 + Local1 + 1) != 0x66 ||
+            XBYT (Arg1 + Local1 + 2) != 0x64 || XBYT (Arg1 + Local1 + 3) != 0x2F)
+        {
+            Return (Ones)
+        }
+        Local1 += 4
+        Local2 = Local1
+        Local3 = Zero
+        While (Local1 < Arg2 && XBYT (Arg1 + Local1) >= 0x30 && XBYT (Arg1 + Local1) <= 0x39 &&
+            Local3 < 0x10000)
+        {
+            Local3 = Local3 * 10 + XBYT (Arg1 + Local1) - 0x30
+            Increment (Local1)
+        }
+        If (Local1 == Local2) { Return (Ones) }
+        If (Local1 < Arg2)
+        {
+            If (XBYT (Arg1 + Local1) != 0x2F) { Return (Ones) }
+        }
+        PFDL = Local1
+        Return (Local3)
+    }
+
+    // Is task Arg0's path Arg1 exactly "/proc/self/fd/<n>" or
+    // "/proc/<own pid>/fd/<n>"? Returns n, or Ones.
     Method (PFDN, 2, NotSerialized)
     {
         Local0 = XADR (PFDB)
@@ -3296,47 +3366,9 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             Increment (Local1)
         }
         If (Local1 == 47) { Return (Ones) }
-        // "/proc/"
-        If (XBYT (Local0) != 0x2F || XBYT (Local0 + 1) != 0x70 || XBYT (Local0 + 2) != 0x72 ||
-            XBYT (Local0 + 3) != 0x6F || XBYT (Local0 + 4) != 0x63 || XBYT (Local0 + 5) != 0x2F)
-        {
-            Return (Ones)
-        }
-        Local1 = 6
-        If (XBYT (Local0 + 6) == 0x73) // "self"
-        {
-            If (XBYT (Local0 + 7) != 0x65 || XBYT (Local0 + 8) != 0x6C || XBYT (Local0 + 9) != 0x66)
-            {
-                Return (Ones)
-            }
-            Local1 = 10
-        }
-        Else
-        {
-            Local3 = Zero
-            While (XBYT (Local0 + Local1) >= 0x30 && XBYT (Local0 + Local1) <= 0x39)
-            {
-                Local3 = Local3 * 10 + XBYT (Local0 + Local1) - 0x30
-                Increment (Local1)
-            }
-            If (Local1 == 6 || Local3 != SKPD (Arg0)) { Return (Ones) }
-        }
-        // "/fd/"
-        If (XBYT (Local0 + Local1) != 0x2F || XBYT (Local0 + Local1 + 1) != 0x66 ||
-            XBYT (Local0 + Local1 + 2) != 0x64 || XBYT (Local0 + Local1 + 3) != 0x2F)
-        {
-            Return (Ones)
-        }
-        Local1 += 4
-        Local2 = Local1
-        Local3 = Zero
-        While (XBYT (Local0 + Local1) >= 0x30 && XBYT (Local0 + Local1) <= 0x39 && Local3 < 0x10000)
-        {
-            Local3 = Local3 * 10 + XBYT (Local0 + Local1) - 0x30
-            Increment (Local1)
-        }
-        If (Local1 == Local2 || XBYT (Local0 + Local1)) { Return (Ones) }
-        Return (Local3)
+        Local2 = PFDK (Arg0, Local0, Local1)
+        If (Local2 == Ones || PFDL != Local1) { Return (Ones) }
+        Return (Local2)
     }
 
     Method (SYOP, 5, NotSerialized)
@@ -9956,6 +9988,17 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         {
             Local3 = Zero - 14 // EFAULT
             If (UCOP (Arg0, Local2, XADR (UTSN), SizeOf (UTSN))) { Local3 = Zero }
+        }
+        ElseIf (Local1 == 73) // flock: advisory, granted at once (one user, no contention tracking)
+        {
+            Local4 = XVWD (Local0 + 9 * 8, Ones) & 0xFFFFFFFF
+            Local5 = Local4 & ~4 // LOCK_NB
+            If (!UFDL (Arg0, Local2 & 0xFFFFFFFF) && !SSTD (Arg0, Local2 & 0xFFFFFFFF))
+            {
+                Local3 = Zero - 9
+            }
+            ElseIf (Local5 != One && Local5 != 2 && Local5 != 8) { Local3 = Zero - 22 }
+            Else { Local3 = Zero }
         }
         ElseIf (Local1 == 72) // fcntl
         {

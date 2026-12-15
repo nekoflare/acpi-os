@@ -175,18 +175,24 @@ xorg-image: $(XORG_BUILD)/xorg-probe $(XORG_BUILD)/Xvfb $(XORG_BUILD)/xorg-defau
 		BOOT_CONFIG=config/limine-xorg.conf BOOT_MODULE=xorg-probe \
 		INITRAMFS_EXTRA="$(call guest_bins,$(XORG_BUILD)/Xvfb) $(XORG_BUILD)/xorg-default.xkm" all
 
-XORG_FS_COMMANDS := cat cp mkdir mv rm rmdir
-XORG_FS_TOOLS := $(XORG_BUILD)/fs-tools
+XORG_COREUTILS := $(XORG_BUILD)/coreutils
+# GNU coreutils programs, each a link to /bin/coreutils (argv[0] dispatch).
+# These replace fs-tools, the old ls and the single-applet busybox builds.
+XORG_COREUTILS_COMMANDS := [ b2sum base32 base64 basename basenc cat chgrp chmod chown chroot \
+	cksum comm cp csplit cut date dd df dir dircolors dirname du echo env expand expr \
+	factor false fmt fold groups head hostid id install join link ln logname ls md5sum \
+	mkdir mkfifo mknod mktemp mv nice nl nohup nproc numfmt od paste pathchk pr printenv \
+	printf ptx pwd readlink realpath rm rmdir seq sha1sum sha224sum sha256sum sha384sum \
+	sha512sum shred shuf sleep sort split stat stty sum sync tac tail tee test timeout \
+	touch tr true truncate tsort tty uname unexpand uniq unlink vdir wc whoami yes
+XORG_COREUTILS_FILES := bin/coreutils=$(XORG_COREUTILS) \
+	$(foreach cmd,$(XORG_COREUTILS_COMMANDS),'bin/$(cmd)->coreutils')
 
-$(eval $(call jinx_artifact,$(XORG_FS_TOOLS),fs-tools,usr/bin/fs-tools))
-
-XORG_LS := $(XORG_BUILD)/busybox-ls
-
-$(eval $(call jinx_artifact,$(XORG_LS),busybox-ls,usr/bin/busybox-ls))
+$(eval $(call jinx_artifact,$(XORG_COREUTILS),coreutils,usr/bin/coreutils))
 
 XORG_DISK := $(XORG_DESKTOP_BUILD)/acpi-xorg.img
 XORG_APPS := $(XORG_BUILD)/busybox $(XORG_BUILD)/xorg-probe $(XORG_BUILD)/Xvfb \
-	$(XORG_DESKTOP_ASSETS)/dwm $(XORG_DESKTOP_ASSETS)/xeyes $(XORG_BUILD)/picom $(XORG_BUILD)/xsetroot $(XORG_BUILD)/xwallpaper $(XORG_BUILD)/xdpyinfo $(XORG_BUILD)/x11perf $(XORG_BUILD)/xcalc $(XORG_BUILD)/grep $(XORG_BUILD)/sed $(XORG_BUILD)/awk $(XORG_BUILD)/tail $(XORG_BUILD)/head $(XORG_BUILD)/find $(XORG_BUILD)/xargs $(XORG_BUILD)/sort $(XORG_BUILD)/uniq $(XORG_BUILD)/cut $(XORG_BUILD)/tr $(XORG_BUILD)/wc $(XORG_BUILD)/tee $(XORG_BUILD)/diff $(XORG_BUILD)/patch $(XORG_BUILD)/file $(XORG_BUILD)/strings $(XORG_BUILD)/stat $(XORG_BUILD)/readlink $(XORG_BUILD)/realpath $(XORG_BUILD)/lspci $(XORG_BUILD)/lscpu $(XORG_BUILD)/clear $(XORG_BUILD)/tar $(XORG_BUILD)/gzip $(XORG_BUILD)/xz $(XORG_BUILD)/lua $(XORG_BUILD)/sqlite3 $(XORG_BUILD)/cmatrix $(XORG_BUILD)/nyancat $(XORG_BUILD)/python3.15 $(XORG_BUILD)/python3 $(XORG_BUILD)/python $(XORG_BUILD)/date $(XORG_BUILD)/sleep $(XORG_BUILD)/conky $(XORG_BUILD)/btop $(XORG_BUILD)/git $(XORG_BUILD)/less $(XORG_BUILD)/make $(XORG_BUILD)/nproc $(XORG_BUILD)/sh $(ST_BUILD)/st \
+	$(XORG_DESKTOP_ASSETS)/dwm $(XORG_DESKTOP_ASSETS)/xeyes $(XORG_BUILD)/picom $(XORG_BUILD)/xsetroot $(XORG_BUILD)/xwallpaper $(XORG_BUILD)/xdpyinfo $(XORG_BUILD)/x11perf $(XORG_BUILD)/xcalc $(XORG_BUILD)/grep $(XORG_BUILD)/sed $(XORG_BUILD)/awk $(XORG_BUILD)/find $(XORG_BUILD)/xargs $(XORG_BUILD)/diff $(XORG_BUILD)/patch $(XORG_BUILD)/file $(XORG_BUILD)/strings $(XORG_BUILD)/lspci $(XORG_BUILD)/lscpu $(XORG_BUILD)/clear $(XORG_BUILD)/tar $(XORG_BUILD)/gzip $(XORG_BUILD)/xz $(XORG_BUILD)/lua $(XORG_BUILD)/sqlite3 $(XORG_BUILD)/cmatrix $(XORG_BUILD)/nyancat $(XORG_BUILD)/python3.15 $(XORG_BUILD)/python3 $(XORG_BUILD)/python $(XORG_BUILD)/conky $(XORG_BUILD)/btop $(XORG_BUILD)/git $(XORG_BUILD)/less $(XORG_BUILD)/make $(XORG_BUILD)/sh $(ST_BUILD)/st \
 	$(XORG_BUILD)/nsxiv $(XORG_BUILD)/screenshot $(XORG_BUILD)/nano $(XORG_BUILD)/vim $(XORG_BUILD)/lite-xl $(XORG_BUILD)/iasl $(XORG_BUILD)/acpixtract $(XORG_BUILD)/aac $(XORG_BUILD)/clang $(XORG_BUILD)/ld.lld $(XORG_BUILD)/llvm-link $(XORG_BUILD)/opt $(XORG_BUILD)/uacpi-test-runner $(XORG_BUILD)/uacpi-barebones-test-runner \
 	$(BASH_BUILD)/fastfetch $(XORG_BUILD)/glxgears $(XORG_BUILD)/glxinfo
 XORG_BASH := bin/bash=$(BASH_BUILD)/bash.elf
@@ -341,24 +347,13 @@ $(eval $(call jinx_artifact,$(XORG_BUILD)/XCalc.ad,xcalc,usr/share/X11/app-defau
 $(eval $(call jinx_artifact,$(XORG_BUILD)/grep,grep,usr/bin/grep))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/sed,sed,usr/bin/sed))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/awk,awk,usr/bin/awk))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/tail,tail,usr/bin/tail))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/head,head,usr/bin/head))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/find,find,usr/bin/find))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/xargs,xargs,usr/bin/xargs))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/sort,sort,usr/bin/sort))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/uniq,uniq,usr/bin/uniq))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/cut,cut,usr/bin/cut))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/tr,tr,usr/bin/tr))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/wc,wc,usr/bin/wc))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/tee,tee,usr/bin/tee))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/diff,diff,usr/bin/diff))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/patch,patch,usr/bin/patch))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/file,file,usr/bin/file))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/magic.mgc,file,usr/share/misc/magic.mgc))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/strings,strings,usr/bin/strings))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/stat,stat,usr/bin/stat))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/readlink,readlink,usr/bin/readlink))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/realpath,realpath,usr/bin/realpath))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/lspci,pciutils,usr/bin/lspci))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/lscpu,lscpu,usr/bin/lscpu))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/clear,clear,usr/bin/clear))
@@ -374,15 +369,12 @@ $(eval $(call jinx_artifact,$(XORG_BUILD)/python3,python,usr/bin/python3))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/python-lib,python,usr/lib/python3.15))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/python,python,usr/bin/python))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/pci.ids,pciutils,usr/share/hwdata/pci.ids))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/date,date,usr/bin/date))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/sleep,sleep,usr/bin/sleep))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/picom,picom,usr/bin/picom))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/conky,conky,usr/bin/conky))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/btop,btop,usr/bin/btop))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/git,git,usr/bin/git))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/less,less,usr/bin/less))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/make,make,usr/bin/make))
-$(eval $(call jinx_artifact,$(XORG_BUILD)/nproc,nproc,usr/bin/nproc))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/iasl,iasl,usr/bin/iasl))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/acpixtract,iasl,usr/bin/acpixtract))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/aac,aac,usr/bin/aac))
@@ -397,6 +389,7 @@ $(eval $(call jinx_artifact,$(XORG_BUILD)/uacpi-test-runner,uacpi-test-runner,us
 $(eval $(call jinx_artifact,$(XORG_BUILD)/uacpi-barebones-test-runner,uacpi-test-runner,usr/bin/uacpi-barebones-test-runner))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/uacpi-tests,uacpi-test-suite,usr/share/uacpi/tests))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/git-upload-pack,git,usr/libexec/git-core/git-upload-pack))
+$(eval $(call jinx_artifact,$(XORG_BUILD)/git-remote-http,git,usr/libexec/git-core/git-remote-http))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/git-template-description,git,usr/share/git-core/templates/description))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/sh,bash,usr/bin/bash))
 $(foreach font,$(XORG_DEJAVU_FONTS),$(eval $(call jinx_artifact,$(XORG_BUILD)/$(font),dejavu-fonts,usr/share/fonts/truetype/dejavu/$(font))))
@@ -441,10 +434,10 @@ $(XORG_BUILD)/hello-dynamic: userspace/hello-dynamic.c $(XORG_MUSL_SHARED)
 		"$$(gcc -print-libgcc-file-name)" "$(XORG_BUILD)/musl-shared/lib/crtn.o" -o $@
 
 $(XORG_DISK): scripts/pack-xorg-disk.sh $(XORG_DESKTOP_BUILD)/kernel.elf $(LIMINE_DIR)/BOOTX64.EFI \
-	$(XORG_DISK_CONFIG) $(XORG_APPS) $(XORG_BUILD)/uacpi-tests config/uacpi-run-tests config/bashrc $(XORG_BUILD)/python-lib $(XORG_BUILD)/lite-xl-data $(XORG_BUILD)/openjdk $(XORG_BUILD)/libasound.so.2 $(BASH_BUILD)/bash.elf $(XORG_BUILD)/git-upload-pack $(XORG_BUILD)/git-template-description $(XORG_DATA) $(XORG_BUILD)/magic.mgc $(XORG_BUILD)/XCalc.ad $(XORG_BUILD)/clang-resource $(XORG_BUILD)/libc-include $(XORG_BUILD)/musl-runtime config/clang.cfg config/pthread-test.c $(XORG_BUILD)/pci.ids config/picom.conf config/lua-test.lua config/sqlite3-test.sh config/acpi-example.asl config/python-test.py config/python-static-modules.txt $(XORG_WALLPAPER) $(XORG_WALLPAPER_CREDIT) $(XORG_TERMINFO) $(XORG_FS_TOOLS) $(XORG_LS) $(XORG_FONT) $(addprefix $(XORG_BUILD)/,$(XORG_DEJAVU_FONTS)) $(XORG_MUSL_SHARED) $(XORG_BUILD)/hello-dynamic $(XORG_GL_DEPS) $(XORG_LWJGL_DEPS) $(XORG_MINECRAFT_DEPS) $(XORG_CLAUDE_DEPS) $(XORG_TLS_DEPS) $(XORG_NETSURF_DEPS) $(XORG_ALPINE_DEPS) catflare.gif Makefile
+	$(XORG_DISK_CONFIG) $(XORG_APPS) $(XORG_BUILD)/uacpi-tests config/uacpi-run-tests config/bashrc $(XORG_BUILD)/python-lib $(XORG_BUILD)/lite-xl-data $(XORG_BUILD)/openjdk $(XORG_BUILD)/libasound.so.2 $(BASH_BUILD)/bash.elf $(XORG_BUILD)/git-upload-pack $(XORG_BUILD)/git-remote-http $(XORG_BUILD)/git-template-description $(XORG_DATA) $(XORG_BUILD)/magic.mgc $(XORG_BUILD)/XCalc.ad $(XORG_BUILD)/clang-resource $(XORG_BUILD)/libc-include $(XORG_BUILD)/musl-runtime config/clang.cfg config/pthread-test.c $(XORG_BUILD)/pci.ids config/picom.conf config/lua-test.lua config/sqlite3-test.sh config/acpi-example.asl config/python-test.py config/python-static-modules.txt $(XORG_WALLPAPER) $(XORG_WALLPAPER_CREDIT) $(XORG_TERMINFO) $(XORG_COREUTILS) $(XORG_FONT) $(addprefix $(XORG_BUILD)/,$(XORG_DEJAVU_FONTS)) $(XORG_MUSL_SHARED) $(XORG_BUILD)/hello-dynamic $(XORG_GL_DEPS) $(XORG_LWJGL_DEPS) $(XORG_MINECRAFT_DEPS) $(XORG_CLAUDE_DEPS) $(XORG_TLS_DEPS) $(XORG_NETSURF_DEPS) $(XORG_ALPINE_DEPS) catflare.gif Makefile
 	sh $< "$@" "$(XORG_DESKTOP_BUILD)/kernel.elf" "$(LIMINE_DIR)/BOOTX64.EFI" \
-		"$(XORG_DISK_CONFIG)" $(call guest_bins,$(XORG_APPS)) $(XORG_BASH) $(XORG_DATA) $(XORG_PICOM_CONFIG) $(XORG_CONKY_CONFIG) .bashrc=config/bashrc $(XORG_LUA_TEST) $(XORG_IASL_EXAMPLE) $(XORG_UACPI_TESTS) bin/uacpi-run-tests=config/uacpi-run-tests bin/sqlite3-test=config/sqlite3-test.sh $(XORG_PYTHON_LIB) $(XORG_PYTHON_TEST) $(XORG_PYTHON_MARKER) $(XORG_FILE_MAGIC) $(XORG_XCALC_APPDEFAULTS) $(XORG_CLANG_FILES) $(XORG_DYNAMIC_FILES) $(XORG_PCI_IDS) $(XORG_LITE_XL_DATA) $(XORG_JDK_FILES) $(XORG_GL_FILES) $(XORG_LWJGL_FILES) $(XORG_MINECRAFT_FILES) $(XORG_CLAUDE_FILES) $(XORG_TLS_FILES) $(XORG_NETSURF_FILES) $(XORG_ALPINE_FILES) $(XORG_WALLPAPER_FILES) usr/libexec/git-core/git-upload-pack=$(XORG_BUILD)/git-upload-pack usr/share/git-core/templates/description=$(XORG_BUILD)/git-template-description usr/share/terminfo/s/st-256color=$(XORG_TERMINFO) \
-		bin/ls=$(XORG_LS) $(foreach cmd,$(XORG_FS_COMMANDS),bin/$(cmd)=$(XORG_FS_TOOLS)) \
+		"$(XORG_DISK_CONFIG)" $(call guest_bins,$(XORG_APPS)) $(XORG_BASH) $(XORG_DATA) $(XORG_PICOM_CONFIG) $(XORG_CONKY_CONFIG) .bashrc=config/bashrc $(XORG_LUA_TEST) $(XORG_IASL_EXAMPLE) $(XORG_UACPI_TESTS) bin/uacpi-run-tests=config/uacpi-run-tests bin/sqlite3-test=config/sqlite3-test.sh $(XORG_PYTHON_LIB) $(XORG_PYTHON_TEST) $(XORG_PYTHON_MARKER) $(XORG_FILE_MAGIC) $(XORG_XCALC_APPDEFAULTS) $(XORG_CLANG_FILES) $(XORG_DYNAMIC_FILES) $(XORG_PCI_IDS) $(XORG_LITE_XL_DATA) $(XORG_JDK_FILES) $(XORG_GL_FILES) $(XORG_LWJGL_FILES) $(XORG_MINECRAFT_FILES) $(XORG_CLAUDE_FILES) $(XORG_TLS_FILES) $(XORG_NETSURF_FILES) $(XORG_ALPINE_FILES) $(XORG_WALLPAPER_FILES) usr/libexec/git-core/git-upload-pack=$(XORG_BUILD)/git-upload-pack usr/libexec/git-core/git-remote-http=$(XORG_BUILD)/git-remote-http 'usr/libexec/git-core/git-remote-https->git-remote-http' usr/share/git-core/templates/description=$(XORG_BUILD)/git-template-description usr/share/terminfo/s/st-256color=$(XORG_TERMINFO) \
+		$(XORG_COREUTILS_FILES) \
 		fonts/dwm-font.ttf="$(XORG_FONT)" $(XORG_FONT_FILES) catflare.gif=catflare.gif
 
 xorg-desktop-image: $(XORG_DISK)

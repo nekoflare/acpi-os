@@ -1,16 +1,17 @@
 version=2.56.1
-revision=1
+revision=2
 cross_compile=yes
 tarball_url="https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz"
 tarball_sha256=f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f
-builddeps="musl"
-deps="zlib"
+builddeps="musl-cxx zlib zlib-shared openssl curl"
+
+# Dynamically linked against the shared libcurl, OpenSSL and zlib (see the
+# curl recipe) so git-remote-http(s) exists and https:// clones work.
 
 configure() { copy_source; }
 
 git_features() {
     printf '%s\n' \
-        NO_CURL=YesPlease \
         NO_OPENSSL=YesPlease \
         NO_EXPAT=YesPlease \
         NO_GETTEXT=YesPlease \
@@ -28,18 +29,32 @@ git_features() {
         FSMONITOR_OS_SETTINGS=
 }
 
+git_env() {
+    export PATH="$sysroot/opt/acpi-musl-cxx/bin:$PATH"
+}
+
 build() {
-    musl_env
+    git_env
     set -- $(git_features)
+    # CURL_LDFLAGS keeps the Makefile away from the host curl-config, and an
+    # empty CC_LD_DYNPATH keeps build-sysroot paths out of the binaries' RPATH.
+    # -rpath-link lets the cross linker resolve libcurl's libssl/libcrypto.
     make -C src -j"$parallelism" \
-        CC="$CC" CFLAGS="$CFLAGS" CPPFLAGS="$CPPFLAGS" LDFLAGS="$LDFLAGS -no-pie" \
+        CC=x86_64-buildroot-linux-musl-gcc CFLAGS="-O2 $APP_CPU_FLAGS" LDFLAGS="-Wl,-rpath-link,$sysroot/usr/lib" \
         prefix=/usr gitexecdir=/usr/libexec/git-core \
         template_dir=/usr/share/git-core/templates \
-        ZLIB_PATH=/sysroot/usr "$@" git git-upload-pack
+        ZLIB_PATH="$sysroot/usr" CURLDIR="$sysroot/usr" CURL_LDFLAGS=-lcurl \
+        CC_LD_DYNPATH= "$@" git git-upload-pack git-remote-http
 }
 
 package() {
+    git_env
+    local execdir="$dest_dir/usr/libexec/git-core"
     install -Dm755 src/git "$dest_dir/usr/bin/git"
-    install -Dm755 src/git-upload-pack "$dest_dir/usr/libexec/git-core/git-upload-pack"
+    install -Dm755 src/git-upload-pack "$execdir/git-upload-pack"
+    install -Dm755 src/git-remote-http "$execdir/git-remote-http"
+    ln -sf git-remote-http "$execdir/git-remote-https"
+    x86_64-buildroot-linux-musl-strip "$dest_dir/usr/bin/git" "$execdir/git-upload-pack" \
+        "$execdir/git-remote-http"
     install -Dm644 /dev/null "$dest_dir/usr/share/git-core/templates/description"
 }

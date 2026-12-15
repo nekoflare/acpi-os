@@ -1,0 +1,29 @@
+version=9.12
+revision=1
+cross_compile=yes
+tarball_url=https://ftp.gnu.org/gnu/coreutils/coreutils-9.12.tar.xz
+tarball_sha256=a480198559733e9b3da999e90543ac6f888a2caa544d8d664c5a1f17e528e210
+builddeps=musl-cxx
+
+# GNU coreutils as one dynamically linked binary (musl libc.so). The disk
+# image links cp, ls, sort and the rest to /bin/coreutils, which dispatches
+# on argv[0]; the list is XORG_COREUTILS_COMMANDS in the Makefile.
+coreutils_env() {
+    export PATH="$sysroot/opt/acpi-musl-cxx/bin:$PATH"
+    export FORCE_UNSAFE_CONFIGURE=1
+}
+configure() {
+    coreutils_env
+    "$source_dir/configure" --host=x86_64-buildroot-linux-musl --prefix=/usr \
+        --enable-single-binary=symlinks --disable-nls --disable-acl --disable-xattr \
+        --disable-libcap --without-selinux --without-openssl --without-libgmp \
+        --enable-no-install-program=chcon,runcon,pinky,users,who,stdbuf,libstdbuf.so \
+        CFLAGS="-O2 $APP_CPU_FLAGS"
+}
+build() { coreutils_env; make -j"$parallelism"; }
+package() {
+    coreutils_env
+    mkdir -p "$dest_dir/usr/bin"
+    cp src/coreutils "$dest_dir/usr/bin/coreutils"
+    x86_64-buildroot-linux-musl-strip "$dest_dir/usr/bin/coreutils"
+}
