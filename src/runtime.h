@@ -86,6 +86,25 @@ aml_context *aml_context_create(void);
  * through Windows 2022 and "Extended Address Space Descriptor". */
 aml_context *aml_context_create_with_host(const aml_host *host);
 void aml_context_destroy(aml_context *ctx);
+/* Creates an execution context that shares Parent's namespace but has its own
+ * execution budget, sync level, held mutexes, and allocation list. A freestanding
+ * kernel gives each CPU a fork so that method-scoped allocation and collection
+ * on one CPU never touch another CPU's temporaries. Collection marks through
+ * the shared namespace and frees only the collecting context's allocations;
+ * the caller must ensure no other context executes AML during a collection.
+ * Destroy forks with aml_context_destroy before their parent. */
+aml_context *aml_context_fork(aml_context *parent);
+
+/* Unlocked regions: AML that runs on a fork while other contexts sharing the
+ * namespace also execute, outside the exclusion collection requires. Enter
+ * returns false while a collection is pending; the caller must then take its
+ * exclusive path instead. Leave ends a region that Enter admitted. A region
+ * must be short, must not block, and must keep only integers live past its
+ * end. A collection that finds a region running skips its sweep, counted by
+ * aml_collection_skips, and admits no new region until a collection completes. */
+bool aml_unlocked_enter(void);
+void aml_unlocked_leave(void);
+uint64_t aml_collection_skips(void);
 
 /* Dynamic SSDT indices are zero-based in --dynamic-ssdt option order.
  * Each context starts with all dynamic tables unloaded. Load initializes the

@@ -106,6 +106,10 @@ struct acpi_cpu_local {
     uint8_t idt[ACPI_IDT_BYTES];
     uint8_t idtr[10];
     _Alignas(16) uint8_t private_tss[ACPI_TSS_BYTES];
+    /* This CPU's AML execution state over the shared kernel namespace. */
+    aml_context *aml;
+    /* Bit N set while this CPU holds subsystem lock N. */
+    uint32_t held_locks;
 };
 
 _Static_assert(offsetof(struct acpi_cpu_local, scheduler_stack) == 0, "GS ABI");
@@ -238,13 +242,173 @@ static inline uint64_t profile_tsc(void)
     return ((uint64_t)hi << 32) | lo;
 }
 
+/* Livepatch rendezvous (LIVEPATCH.md section 3). The CPU that holds the
+   scheduler lock brings every other online CPU here with interrupts off,
+   changes kernel text, then releases them. Each one executes CPUID before
+   it leaves, so it refetches the changed bytes.
+
+   A CPU answers from the IPI handler when its interrupts are on (user mode,
+   or idle in acpi_wait_irq), or else by polling: every path that runs with
+   interrupts off and without the lock ends at the scheduler lock or, before
+   SMP release, at the release wait, and both spin loops poll here. A CPU
+   spinning on the lock the requester holds therefore cannot deadlock it. */
+static uint8_t cpu_online[ACPI_MAX_CPUS];
+static volatile uint64_t rendezvous_active;   /* generation in progress, or 0 */
+static volatile uint64_t rendezvous_released; /* generation whose CPUs may go */
+static volatile uint64_t rendezvous_arrived, rendezvous_left;
+static uint64_t rendezvous_generation;
+static uint64_t rendezvous_seen[ACPI_MAX_CPUS];
+
+static inline void serialize_cpu(void)
+{
+    uint32_t eax = 0, ebx, ecx = 0, edx;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx) : : "memory");
+}
+
+/* Join the rendezvous in progress, once per generation. Interrupts are off. */
+static void rendezvous_join(void)
+{
+    uint64_t generation = __atomic_load_n(&rendezvous_active, __ATOMIC_ACQUIRE);
+    if (!generation)
+        return;
+    struct acpi_cpu_local *local = current_cpu();
+    uint64_t index = local ? local->index : 0;
+    if (rendezvous_seen[index] == generation)
+        return;
+    rendezvous_seen[index] = generation;
+    __atomic_fetch_add(&rendezvous_arrived, 1, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&rendezvous_released, __ATOMIC_ACQUIRE) != generation)
+        __asm__ volatile("pause" ::: "memory");
+    serialize_cpu();
+    __atomic_fetch_add(&rendezvous_left, 1, __ATOMIC_RELEASE);
+}
+
+/* Subsystem locks (SMP_SCALING.md step 3). Each one is a test-and-set word
+   in a native table, named from ASL by a constant ID; the word holds the
+   owner's CPU index plus one. Lock order:
+     - the scheduler lock first, then subsystem locks in increasing ID;
+     - never the scheduler lock, and never a lower or equal ID, while a
+       subsystem lock is held.
+   A per-CPU mask of held IDs enforces it. A violation is reported on
+   serial (LOCKORDER) and counted, then the operation goes ahead as
+   requested, so a resulting deadlock still shows its cause. Waiters spin
+   with interrupts off and poll the livepatch rendezvous as the scheduler
+   lock's waiters do. */
+#define SUBSYSTEM_LOCKS 16
+static uint32_t subsystem_locks[SUBSYSTEM_LOCKS];
+static uint64_t subsystem_spin_total;
+static uint64_t lock_order_errors;
+static uint32_t boot_held_locks; /* before this CPU's GS base is set */
+
+static void fault_serial_write(const char *message);
+static void fault_serial_hex(const char *label, uint64_t value);
+uint64_t acpi_console_sync(void);
+
+static uint32_t *held_locks(void)
+{
+    struct acpi_cpu_local *local = current_cpu();
+    return local ? &local->held_locks : &boot_held_locks;
+}
+
+static void lock_order_report(const char *what, uint64_t id, uint64_t held, uint64_t site)
+{
+    if (__atomic_fetch_add(&lock_order_errors, 1, __ATOMIC_RELAXED) >= 16)
+        return;
+    struct acpi_cpu_local *local = current_cpu();
+    acpi_console_sync();
+    fault_serial_write("LOCKORDER ");
+    fault_serial_write(what);
+    fault_serial_hex(" cpu=0x", local ? local->index : UINT32_MAX);
+    fault_serial_hex(" id=0x", id);
+    fault_serial_hex(" held=0x", held);
+    fault_serial_hex(" site=0x", site);
+    fault_serial_write("\r\n");
+}
+
+uint64_t acpi_subsystem_lock(uint64_t id)
+{
+    uint64_t site = (uint64_t)__builtin_return_address(0);
+    uint32_t *held = held_locks();
+    if (id >= SUBSYSTEM_LOCKS) {
+        lock_order_report("bad-id", id, *held, site);
+        return 0;
+    }
+    /* Any held ID at or above this one breaks the increasing order; the
+       same ID would deadlock on itself. */
+    if (*held >> id)
+        lock_order_report("order", id, *held, site);
+    struct acpi_cpu_local *local = current_cpu();
+    uint32_t mine = (local ? local->index : 0) + 1;
+    uint32_t *word = &subsystem_locks[id];
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(word, &expected, mine, 0,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        uint64_t start = profile_tsc();
+        do {
+            while (__atomic_load_n(word, __ATOMIC_RELAXED)) {
+                __asm__ volatile("pause" ::: "memory");
+                if (__atomic_load_n(&rendezvous_active, __ATOMIC_RELAXED))
+                    rendezvous_join();
+            }
+            expected = 0;
+        } while (!__atomic_compare_exchange_n(word, &expected, mine, 0,
+                                              __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+        __atomic_fetch_add(&subsystem_spin_total, profile_tsc() - start, __ATOMIC_RELAXED);
+    }
+    *held |= 1u << id;
+    return 0;
+}
+
+/* XSBN (Id): take lock Id unless this CPU already holds it. Returns 1 when
+   it was taken here (release it with XSBU), 0 when already held. For locks
+   whose holders nest, such as the mm lock around a syscall that faults pages
+   in through UFLT. */
+uint64_t acpi_subsystem_lock_nested(uint64_t id)
+{
+    if (id < SUBSYSTEM_LOCKS && (*held_locks() & (1u << id)))
+        return 0;
+    acpi_subsystem_lock(id);
+    return 1;
+}
+
+/* XFFC (Kind): count a page fault (0) or syscall (1) completed without the
+   scheduler lock. */
+static uint64_t fast_faults, fast_syscalls;
+uint64_t acpi_fast_fault_done(uint64_t kind)
+{
+    __atomic_fetch_add(kind ? &fast_syscalls : &fast_faults, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+uint64_t acpi_subsystem_unlock(uint64_t id)
+{
+    uint64_t site = (uint64_t)__builtin_return_address(0);
+    uint32_t *held = held_locks();
+    struct acpi_cpu_local *local = current_cpu();
+    uint32_t mine = (local ? local->index : 0) + 1;
+    if (id >= SUBSYSTEM_LOCKS || !(*held & (1u << id)) ||
+        __atomic_load_n(&subsystem_locks[id], __ATOMIC_RELAXED) != mine) {
+        /* Releasing a lock this CPU does not own would admit a second owner. */
+        lock_order_report("not-owner", id, *held, site);
+        return 0;
+    }
+    *held &= ~(1u << id);
+    __atomic_store_n(&subsystem_locks[id], 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
 static void scheduler_acquire(uint64_t site)
 {
+    uint32_t held = *held_locks();
+    if (held)
+        lock_order_report("scheduler", 0, held, site);
     uint64_t start = profile_tsc();
     uint32_t spin_checks = 0;
     while (__atomic_exchange_n(&scheduler_locked, 1, __ATOMIC_ACQUIRE)) {
         while (__atomic_load_n(&scheduler_locked, __ATOMIC_RELAXED)) {
             __asm__ volatile("pause" ::: "memory");
+            if (__atomic_load_n(&rendezvous_active, __ATOMIC_RELAXED))
+                rendezvous_join();
             /* Keep timestamp reads out of the hot pause loop. */
             if (++spin_checks == 4096) {
                 spin_checks = 0;
@@ -381,12 +545,45 @@ uint64_t acpi_lock_profile(uint64_t which)
             __atomic_fetch_sub(&lock_spin_total, value, __ATOMIC_RELAXED);
         return value;
     }
+    if (index == 5) {
+        /* Collections skipped because an unlocked region was running. */
+        static uint64_t skips_cleared;
+        uint64_t total = aml_collection_skips();
+        value = total - skips_cleared;
+        if (which & 0x100)
+            skips_cleared = total;
+        return value;
+    }
+    if (index >= 6 && index <= 9) {
+        /* Subsystem lock spin cycles; lock order violations; unlocked faults
+           and syscalls. */
+        uint64_t *counter = index == 6 ? &subsystem_spin_total
+                          : index == 7 ? &lock_order_errors
+                          : index == 8 ? &fast_faults : &fast_syscalls;
+        value = __atomic_load_n(counter, __ATOMIC_RELAXED);
+        if (which & 0x100)
+            __atomic_fetch_sub(counter, value, __ATOMIC_RELAXED);
+        return value;
+    }
     if (index > 4)
         return 0;
     value = lock_profile[index];
     if (which & 0x100)
         lock_profile[index] = 0;
     return value;
+}
+
+/* XUEN: admit an unlocked ASL region, or return 0 while a collection is
+   pending so the caller takes the locked path. See SMP_SCALING.md step 2. */
+uint64_t acpi_unlocked_enter(void)
+{
+    return aml_unlocked_enter();
+}
+
+uint64_t acpi_unlocked_leave(void)
+{
+    aml_unlocked_leave();
+    return 0;
 }
 
 uint64_t acpi_scheduler_unlock(void)
@@ -405,8 +602,6 @@ uint64_t acpi_scheduler_lock(void)
 
 static uint32_t aml_error_reports;
 
-static void fault_serial_write(const char *message);
-static void fault_serial_hex(const char *label, uint64_t value);
 static uint32_t read_local_apic(uint32_t offset);
 static void write_local_apic(uint32_t offset, uint32_t value);
 
@@ -441,8 +636,10 @@ uint64_t acpi_schedule_step(void)
 {
     uint64_t result = 0;
     scheduler_acquire((uint64_t)__builtin_return_address(0));
-    if (kernel_context) {
-        int32_t status = aml_SSTP(kernel_context, &result);
+    struct acpi_cpu_local *local = current_cpu();
+    aml_context *ctx = local && local->aml ? local->aml : kernel_context;
+    if (ctx) {
+        int32_t status = aml_SSTP(ctx, &result);
         if (status)
             aml_step_failed(status);
     }
@@ -726,9 +923,12 @@ static _Noreturn void acpi_secondary_cpu(struct limine_mp_info *cpu)
     acpi_load_cpu_tables(local->gdtr, local->idtr, 0x28, local);
     acpi_enable_cpu_features();
     configure_syscall_msrs();
+    __atomic_store_n(&cpu_online[local->index], 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&secondary_cpus_online, 1, __ATOMIC_RELEASE);
-    while (!__atomic_load_n(&smp_release, __ATOMIC_ACQUIRE))
+    while (!__atomic_load_n(&smp_release, __ATOMIC_ACQUIRE)) {
         __asm__ volatile("pause" ::: "memory");
+        rendezvous_join();
+    }
 
     configure_local_apic_timer();
     for (;;)
@@ -750,6 +950,8 @@ uint64_t acpi_smp_init(uint64_t gdt_address, uint64_t idt_address,
     bsp->index = 0;
     bsp->lapic_id = (uint32_t)bsp_id;
     bsp->tss = bsp_tss_address;
+    bsp->aml = kernel_context;
+    cpu_online[0] = 1;
     uint64_t slot = 1;
     for (uint64_t i = 0; i < reported && slot < cpu_count; ++i) {
         struct limine_mp_info *info = mp && mp->cpus ? mp->cpus[i] : NULL;
@@ -765,6 +967,11 @@ uint64_t acpi_smp_init(uint64_t gdt_address, uint64_t idt_address,
         for (unsigned j = 0; j < ACPI_IDT_BYTES; ++j) local->idt[j] = source_idt[j];
         local->tss = (uintptr_t)local->private_tss;
         make_tss_descriptor(local);
+        /* Without its own allocation list, an AP's method-scoped temporaries
+           would interleave with every other CPU's on one list. */
+        local->aml = kernel_context ? aml_context_fork(kernel_context) : NULL;
+        if (kernel_context && !local->aml)
+            continue;
         ++slot;
     }
     cpu_count = slot;
@@ -1129,6 +1336,270 @@ uint64_t acpi_page_range(uint64_t index, uint64_t field)
     return field ? limit : first;
 }
 
+/* Physical page frontier shared by the ASL page allocator and the kernel
+   heap (early-memory.c). Fresh ASL pages come from the bottom of the usable
+   ranges upward (acpi_page_bump); heap chunks come from the top downward
+   (acpi_heap_take). Memory runs out only when the two meet, so the heap can
+   grow into all of free RAM instead of being a fixed arena. Pages the ASL
+   frees go on a free list (linked through each page's first qword) and never
+   come back to the frontier. One native lock, the frontier lock, guards the
+   frontier, the free list and the used-page count, so pages can be taken and
+   returned from any CPU without the scheduler lock. It is a leaf lock: lock
+   order is scheduler, subsystem locks, heap lock, then frontier lock. */
+#define FRONTIER_RANGES 256
+static uint32_t frontier_lock;
+static uint64_t bump_index; /* range the bottom frontier is in */
+static uint64_t bump_next;  /* next free address there, or 0 before it is entered */
+static uint32_t bump_blocked;
+static uint64_t page_free_head;   /* physical address of the first free page, or 0 */
+static uint64_t page_free_hidden; /* the free list while bump_blocked hides it */
+static uint64_t pages_used;       /* pages the ASL holds (PALC, PCON) */
+static uint64_t heap_floor[FRONTIER_RANGES]; /* lowest heap address per range, or 0 */
+static uint64_t heap_grown_bytes;
+
+static void frontier_acquire(void)
+{
+    while (__atomic_exchange_n(&frontier_lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&frontier_lock, __ATOMIC_RELAXED))
+            __asm__ volatile("pause" ::: "memory");
+}
+
+static void frontier_release(void)
+{
+    __atomic_store_n(&frontier_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* Usable bounds of range Index below any heap chunks taken from its top. */
+static bool frontier_range(uint64_t index, uint64_t *first, uint64_t *limit)
+{
+    *first = acpi_page_range(index, 0);
+    if (!*first || *first == UINT64_MAX)
+        return false;
+    *limit = acpi_page_range(index, 1);
+    if (index < FRONTIER_RANGES && heap_floor[index])
+        *limit = heap_floor[index];
+    return *first < *limit;
+}
+
+/* Move the bottom frontier to a range with space. Frontier lock held. */
+static bool frontier_bottom(uint64_t *next, uint64_t *limit)
+{
+    while (boot_memory_map && bump_index < boot_memory_map->count) {
+        uint64_t first, end;
+        if (frontier_range(bump_index, &first, &end)) {
+            if (!bump_next)
+                bump_next = first;
+            if (bump_next < end) {
+                *next = bump_next;
+                *limit = end;
+                return true;
+            }
+        }
+        ++bump_index;
+        bump_next = 0;
+    }
+    return false;
+}
+
+/* XPBM (Count, Below): take Count consecutive fresh pages from the bottom
+   frontier's current range, count them as used (XPFR returns them one at a
+   time), and return their physical base, or zero if that
+   range cannot hold them (the caller drains its tail one page at a time) or
+   if Below is nonzero and the base is not below it. Count zero returns the
+   bytes left in the current range instead, moving past exhausted ranges. */
+static uint64_t page_bump_locked(uint64_t count, uint64_t below)
+{
+    uint64_t result = 0, next, limit;
+    if (!bump_blocked && frontier_bottom(&next, &limit)) {
+        if (!count) {
+            result = limit - next;
+        } else if (count <= (limit - next) / PAGE_SIZE && (!below || next < below)) {
+            result = next;
+            bump_next = next + count * PAGE_SIZE;
+            pages_used += count;
+        }
+    }
+    return result;
+}
+
+uint64_t acpi_page_bump(uint64_t count, uint64_t below)
+{
+    frontier_acquire();
+    uint64_t result = page_bump_locked(count, below);
+    frontier_release();
+    return result;
+}
+
+/* XPAL: one physical page, from the free list first, then the frontier.
+   Its first qword (the free-list link) is zeroed; the rest is not. Returns
+   zero when memory is exhausted. */
+uint64_t acpi_page_alloc(void)
+{
+    frontier_acquire();
+    uint64_t page = page_free_head;
+    if (page) {
+        uint64_t *link = (uint64_t *)(direct_map_offset + page);
+        page_free_head = *link;
+        *link = 0;
+        ++pages_used;
+    } else {
+        page = page_bump_locked(1, 0);
+    }
+    frontier_release();
+    return page;
+}
+
+/* XPFR (Page): return a page from XPAL or XPBM. The caller must own it and
+   return it exactly once. */
+uint64_t acpi_page_free(uint64_t page)
+{
+    if (!page || (page & (PAGE_SIZE - 1)))
+        return 0;
+    frontier_acquire();
+    *(uint64_t *)(direct_map_offset + page) = page_free_head;
+    page_free_head = page;
+    --pages_used;
+    frontier_release();
+    return 0;
+}
+
+static uint64_t zero_stashed; /* pages in the per-CPU zeroed stashes (acpi_zero_fill) */
+
+/* XPUS: pages the ASL holds, for free-memory totals. */
+uint64_t acpi_pages_used(void)
+{
+    uint64_t used = __atomic_load_n(&pages_used, __ATOMIC_RELAXED);
+    uint64_t stashed = __atomic_load_n(&zero_stashed, __ATOMIC_RELAXED);
+    return used > stashed ? used - stashed : 0;
+}
+
+/* XPBX (Blocked): make page allocation report exhaustion (for the VRTX
+   self-test) and return the previous setting. Blocking also sets the free
+   list aside, so pages freed while blocked are the only ones XPAL returns;
+   unblocking puts the hidden list back behind them. */
+uint64_t acpi_page_bump_block(uint64_t blocked)
+{
+    frontier_acquire();
+    uint64_t previous = bump_blocked;
+    if (blocked && !previous) {
+        page_free_hidden = page_free_head;
+        page_free_head = 0;
+    } else if (!blocked && previous && page_free_hidden) {
+        uint64_t *tail = &page_free_head;
+        while (*tail)
+            tail = (uint64_t *)(direct_map_offset + *tail);
+        *tail = page_free_hidden;
+        page_free_hidden = 0;
+    }
+    bump_blocked = blocked ? 1 : 0;
+    frontier_release();
+    return previous;
+}
+
+/* Take Bytes (page multiple) of physically contiguous memory from the top
+   frontier for the kernel heap. Returns its direct-map address, or zero. */
+uint64_t acpi_heap_take(uint64_t bytes)
+{
+    if (!direct_map_offset || !boot_memory_map || !bytes ||
+        bytes > UINT64_MAX - (PAGE_SIZE - 1))
+        return 0;
+    bytes = (bytes + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    uint64_t result = 0;
+    frontier_acquire();
+    uint64_t count = boot_memory_map->count < FRONTIER_RANGES ? boot_memory_map->count
+                                                              : FRONTIER_RANGES;
+    for (uint64_t i = count; !result && i > bump_index;) {
+        --i;
+        uint64_t first, end;
+        if (!frontier_range(i, &first, &end))
+            continue;
+        uint64_t floor = i == bump_index && bump_next ? bump_next : first;
+        if (end > floor && end - floor >= bytes) {
+            heap_floor[i] = end - bytes;
+            heap_grown_bytes += bytes;
+            result = direct_map_offset + end - bytes;
+        }
+    }
+    frontier_release();
+    return result;
+}
+
+/* XHPG: pages the heap has taken from the frontier, for free-memory totals. */
+uint64_t acpi_heap_pages(void)
+{
+    return __atomic_load_n(&heap_grown_bytes, __ATOMIC_RELAXED) / PAGE_SIZE;
+}
+
+/* Wakeups that code without the scheduler lock can request
+   (SMP_SCALING.md step 6). Readiness marks: XWKA asks SKNT to recheck every
+   socket, poll and epoll waiter (formerly SKCH = One); XWKB ORs the
+   signature bits of changed objects (formerly SKCB, via SKCG). SKNT takes
+   them with XWKT under the scheduler lock. A producer marks after its
+   change, and a waiter tests and enqueues itself in one hold of the
+   scheduler lock, so a mark taken by SKNT always finds either the change
+   or the waiter.
+   Run queue: XWKQ queues a task this CPU removed from its wait structure
+   (exactly once) for SQAP; WKFL drains this CPU's queue under the lock.
+   SSTP runs WKFL and SKNT after each XSLK when XWKP reports work, so an
+   unlocked region that wakes anything must reach XSLK next. */
+#define WAKE_QUEUE 64
+static uint64_t wake_all, wake_bits;
+static uint64_t wake_queue[ACPI_MAX_CPUS][WAKE_QUEUE];
+static uint32_t wake_count[ACPI_MAX_CPUS];
+
+uint64_t acpi_wake_all(void)
+{
+    __atomic_store_n(&wake_all, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+uint64_t acpi_wake_bits(uint64_t bits)
+{
+    __atomic_fetch_or(&wake_bits, bits, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+/* XWKT (Which): take and clear the marks: 0 the recheck-all flag, 1 the bits. */
+uint64_t acpi_wake_take(uint64_t which)
+{
+    return __atomic_exchange_n(which ? &wake_bits : &wake_all, 0, __ATOMIC_SEQ_CST);
+}
+
+/* XWKP: bit 0 when marks are pending, bit 1 when this CPU's queue is not empty. */
+uint64_t acpi_wake_pending(void)
+{
+    uint64_t cpu = acpi_current_cpu_id();
+    uint64_t result = (__atomic_load_n(&wake_all, __ATOMIC_ACQUIRE) |
+                       __atomic_load_n(&wake_bits, __ATOMIC_ACQUIRE)) ? 1 : 0;
+    if (cpu < ACPI_MAX_CPUS && wake_count[cpu])
+        result |= 2;
+    return result;
+}
+
+/* XWKQ (Task): queue a task for SQAP. Returns 0 when the queue is full; the
+   caller must then wake it under the scheduler lock itself. */
+uint64_t acpi_wake_queue(uint64_t task)
+{
+    uint64_t cpu = acpi_current_cpu_id();
+    if (!task || cpu >= ACPI_MAX_CPUS || wake_count[cpu] >= WAKE_QUEUE)
+        return 0;
+    wake_queue[cpu][wake_count[cpu]++] = task;
+    return 1;
+}
+
+/* XWKD: the oldest queued task of this CPU, or zero. */
+uint64_t acpi_wake_dequeue(void)
+{
+    uint64_t cpu = acpi_current_cpu_id();
+    if (cpu >= ACPI_MAX_CPUS || !wake_count[cpu])
+        return 0;
+    uint64_t task = wake_queue[cpu][0];
+    for (uint32_t i = 1; i < wake_count[cpu]; ++i)
+        wake_queue[cpu][i - 1] = wake_queue[cpu][i];
+    --wake_count[cpu];
+    return task;
+}
+
 uint64_t acpi_page_root(void)
 {
     uint64_t cr4, cr3;
@@ -1142,10 +1613,52 @@ uint64_t acpi_page_root(void)
 
 uint64_t acpi_clear_page(uint64_t address)
 {
-    uint64_t *page = (uint64_t *)address;
-    for (uint64_t i = 0; i < PAGE_SIZE / sizeof(*page); ++i)
-        page[i] = 0;
+    uint64_t count = PAGE_SIZE / 8;
+    __asm__ volatile("rep stosq" : "+D"(address), "+c"(count) : "a"(0) : "memory");
     return 0;
+}
+
+/* Per-CPU stash of zeroed pages (SMP_SCALING.md step 5a). SSTP refills it
+   after a user page fault, before it retakes the scheduler lock, so the
+   zeroing that demand faults and fault-around need happens off that lock.
+   Interrupts are off in kernel code, so the owning CPU is the only user of
+   its stash and no lock is needed. Stashed pages are free memory: XPUS
+   leaves them out (zero_stashed). */
+#define ZERO_STASH 20 /* one fault-around block (16 pages) plus page tables */
+static uint64_t zero_stash[ACPI_MAX_CPUS][ZERO_STASH];
+static uint32_t zero_count[ACPI_MAX_CPUS];
+
+/* XZFL: fill this CPU's stash. Returns the number of stashed pages. */
+uint64_t acpi_zero_fill(void)
+{
+    uint64_t cpu = acpi_current_cpu_id();
+    if (cpu >= ACPI_MAX_CPUS || !direct_map_offset)
+        return 0;
+    while (zero_count[cpu] < ZERO_STASH) {
+        uint64_t page = acpi_page_alloc();
+        if (!page)
+            break;
+        acpi_clear_page(direct_map_offset + page);
+        zero_stash[cpu][zero_count[cpu]++] = page;
+        __atomic_add_fetch(&zero_stashed, 1, __ATOMIC_RELAXED);
+    }
+    return zero_count[cpu];
+}
+
+/* XZPG: a zeroed physical page, from this CPU's stash or freshly allocated
+   and cleared. Zero when memory is exhausted. */
+uint64_t acpi_zero_page(void)
+{
+    uint64_t cpu = acpi_current_cpu_id();
+    if (cpu < ACPI_MAX_CPUS && zero_count[cpu] &&
+        !__atomic_load_n(&bump_blocked, __ATOMIC_RELAXED)) { /* VRTX sees exhaustion */
+        __atomic_sub_fetch(&zero_stashed, 1, __ATOMIC_RELAXED);
+        return zero_stash[cpu][--zero_count[cpu]];
+    }
+    uint64_t page = acpi_page_alloc();
+    if (page)
+        acpi_clear_page(direct_map_offset + page);
+    return page;
 }
 
 /* Copy between disjoint, already mapped kernel addresses. */
@@ -1237,6 +1750,72 @@ uint64_t acpi_tlb_shootdown(uint64_t root)
             __asm__ volatile("pause" ::: "memory");
     }
     return targets;
+}
+
+#define ACPI_RENDEZVOUS_VECTOR 0xF1
+
+/* Vector 0xF1 from x86.S, on a CPU running user code or idle with interrupts
+   on. Its priority class is above every device vector, whose EOI the ASL
+   dispatcher sends later, so it is never held back behind one. */
+void acpi_rendezvous_interrupt(void)
+{
+    rendezvous_join();
+    write_local_apic(0xB0, 0);
+}
+
+/* Called with the scheduler lock held and interrupts off. Stop every other
+   online CPU in rendezvous_join, run Work, serialize, release them, and wait
+   until all have serialized. Returns the number of other CPUs stopped. */
+uint64_t acpi_rendezvous(void (*work)(void *), void *argument)
+{
+    struct acpi_cpu_local *self = current_cpu();
+    uint64_t self_index = self ? self->index : 0;
+    uint64_t generation = ++rendezvous_generation, expected = 0;
+    bool can_interrupt = scheduler_lapic_virtual || scheduler_x2apic;
+    __atomic_store_n(&rendezvous_arrived, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&rendezvous_left, 0, __ATOMIC_RELAXED);
+    rendezvous_seen[self_index] = generation;
+    __atomic_store_n(&rendezvous_active, generation, __ATOMIC_SEQ_CST);
+    for (uint64_t i = 0; i < cpu_count; ++i) {
+        if (i == self_index || !__atomic_load_n(&cpu_online[i], __ATOMIC_ACQUIRE))
+            continue;
+        ++expected;
+        if (can_interrupt)
+            send_ipi(cpu_locals[i].lapic_id, ACPI_RENDEZVOUS_VECTOR);
+    }
+    while (__atomic_load_n(&rendezvous_arrived, __ATOMIC_ACQUIRE) < expected)
+        __asm__ volatile("pause" ::: "memory");
+    work(argument);
+    serialize_cpu();
+    __atomic_store_n(&rendezvous_released, generation, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&rendezvous_left, __ATOMIC_ACQUIRE) < expected)
+        __asm__ volatile("pause" ::: "memory");
+    __atomic_store_n(&rendezvous_active, 0, __ATOMIC_RELEASE);
+    return expected;
+}
+
+/* The direct-map alias of kernel virtual Address, from the current page
+   tables, or 0 if it is not mapped. The direct map is writable and not
+   executable, so kernel text is changed there and never mapped W+X. */
+uint64_t acpi_kernel_alias(uint64_t address)
+{
+    if (!direct_map_offset)
+        return 0;
+    uint64_t table;
+    __asm__ volatile("movq %%cr3, %0" : "=r"(table));
+    for (int shift = 39; shift >= 12; shift -= 9) {
+        uint64_t entry = *(volatile uint64_t *)(direct_map_offset + (table & 0x000ffffffffff000ull) +
+                                                ((address >> shift) & 0x1ff) * 8);
+        if (!(entry & 1))
+            return 0;
+        if (shift == 12 || (shift < 39 && (entry & 0x80))) {
+            uint64_t page = UINT64_C(1) << shift;
+            uint64_t physical = (entry & 0x000ffffffffff000ull & ~(page - 1)) | (address & (page - 1));
+            return direct_map_offset + physical;
+        }
+        table = entry;
+    }
+    return 0;
 }
 
 static bool acpi_byte_mapped(uint64_t address)
@@ -2031,6 +2610,9 @@ uint64_t acpi_wait_irq(uint64_t cycles)
 {
     struct acpi_cpu_local *local = current_cpu();
     if (!local) return 0;
+    if (local->held_locks)
+        lock_order_report("idle", 0, local->held_locks,
+                          (uint64_t)__builtin_return_address(0));
     local->irq_pending = 0;
     if (!cycles && blk_ready && !blk.msix && __atomic_load_n(&blk.inflight, __ATOMIC_RELAXED)) {
         // No disk interrupt: poll the device until it or an interrupt has news.

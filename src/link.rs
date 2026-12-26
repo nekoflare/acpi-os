@@ -7,7 +7,7 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::{env, fs};
 
 use crate::ir::{Context, Module};
@@ -40,15 +40,18 @@ impl Drop for TemporaryDirectory {
     }
 }
 
+/// Runs `command` with stderr inherited, so its diagnostics reach the user
+/// directly. Nothing is captured: capturing needs pipes, and the ACPI OS
+/// guest rejects FIONBIO on pipes, which `Command::output` requires. Stdout
+/// is discarded because ours carries the generated IR.
 fn run(command: &mut Command) -> Result<(), String> {
-    let output = command
-        .output()
+    let status = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .status()
         .map_err(|error| format!("{command:?}: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{command:?}: {}",
-            String::from_utf8_lossy(&output.stderr).trim(),
-        ));
+    if !status.success() {
+        return Err(format!("{command:?}: {status}"));
     }
     Ok(())
 }

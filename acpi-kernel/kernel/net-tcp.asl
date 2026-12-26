@@ -703,7 +703,7 @@
         XSTQ (Arg0 + TBRD, Zero)
         XSTQ (Arg0 + TBCW, XLDQ (Arg0 + TBMS) * 10)
         TPKS (Arg0)
-        SKCH = One
+        XWKA ()
     }
 
     // Take the peer's initial sequence number and options from the SYN in TR*.
@@ -748,7 +748,7 @@
         XSTQ (Arg0 + TBKD, Zero)
         TPFC (Arg0, 64)
         TPUL (Arg0)
-        SKCH = One
+        XWKA ()
         Local1 = XLDQ (Arg0 + TBPA)
         If (Local1)
         {
@@ -787,7 +787,7 @@
         Local0 = MNOW () + TPTW
         XSTQ (Arg0 + TBKD, Local0)
         NTIM (Local0)
-        SKCH = One
+        XWKA ()
     }
 
     // The connection of socket Arg0, at address Arg1 port Arg2, with peer Arg3
@@ -1075,7 +1075,7 @@
             {
                 XSTQ (Arg0 + TBRN, (XLDQ (Arg0 + TBRN) + One) & 0xFFFFFFFF)
                 XSTQ (Arg0 + INSH, XLDQ (Arg0 + INSH) | One)
-                SKCH = One
+                XWKA ()
                 If (Local0 == 4) { XSTQ (Arg0 + TBST, 7) }
                 ElseIf (Local0 == 5)
                 {
@@ -1100,7 +1100,7 @@
         Else { XSTQ (Local0 + TBAH, Arg0) }
         XSTQ (Local0 + TBAT, Arg0)
         XSTQ (Arg0 + TBAL, Zero)
-        SKCH = One
+        XWKA ()
     }
 
     // The ACK of the segment in TR* for a synchronized Arg0. Returns zero if
@@ -1157,7 +1157,7 @@
                         XSTQ (Arg0 + TBKD, Local7)
                         NTIM (Local7)
                     }
-                    SKCH = One
+                    XWKA ()
                 }
                 ElseIf (Local6 == 8) { TPTI (Arg0) }
                 ElseIf (Local6 == 9)
@@ -1226,7 +1226,7 @@
         If (Local3 > 0x40000000) { Local3 = 0x40000000 }
         XSTQ (Arg0 + TBCW, Local3)
         XSTQ (Arg0 + TBDA, Zero)
-        SKCH = One
+        XWKA ()
     }
 
     // A duplicate ACK: the third starts fast retransmit (RFC 6582).
@@ -1312,7 +1312,7 @@
         }
         XSTQ (Arg0 + TBRL, Local4 + Local6)
         XSTQ (Arg0 + TBRN, Local5)
-        If (Local6) { SKCH = One }
+        If (Local6) { XWKA () }
         If (Local3 < TRDL) { TPAN (Arg0) }
         TRDL = Local3
         Local7 = XLDQ (Arg0 + TBAB) + Local3
@@ -1771,7 +1771,7 @@
             }
             Local0 = Local1
         }
-        SKCH = One
+        XWKA ()
     }
 
     // Queue our FIN: shutdown(SHUT_WR) or close.
@@ -1803,7 +1803,7 @@
             Return (Zero)
         }
         XSTQ (Arg0 + INSH, XLDQ (Arg0 + INSH) | Local1)
-        SKCH = One
+        XWKA ()
         If (!Local0) { Return (Zero - 107) } // ENOTCONN
         If (Local1 & 2) { TPFN (Arg0) }
         Return (Zero)

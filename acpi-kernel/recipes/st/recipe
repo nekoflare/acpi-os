@@ -2,7 +2,7 @@ version=0.9.3
 tarball_url=https://dl.suckless.org/st/st-0.9.3.tar.gz
 tarball_sha256=9ed9feabcded713d4ded38c8cebf36a3b08f0042ef7934a0e2b2409da56e649b
 builddeps="musl libxft"
-revision=2
+revision=3
 cross_compile=yes
 
 build() {

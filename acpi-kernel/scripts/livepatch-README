@@ -1,0 +1,105 @@
+LIVEPATCH: replacing kernel ASL methods in the running ACPI OS kernel
+======================================================================
+
+This directory (/usr/lib/livepatch) belongs to the kernel you are running.
+It was made by the same build as that kernel:
+
+  livepatch.py   the tool (run it as `livepatch`, which is /bin/livepatch)
+  kernel.elf     the running kernel (build ID checked against /proc/livepatch)
+  aml.o          its compiled ASL, before linking
+  layout.txt     its slot map: every global ASL object and method signature
+  flags          the exact aac/opt/clang flags that built it
+  src/           its full kernel source (kernel.asl, procfs.asl, boot.c, ...)
+  gen/vdso.asl   a generated include that kernel.asl needs
+
+A patch replaces whole methods (e.g. SYIO, the ioctl syscall) with new
+versions compiled from edited source. Other methods, the C kernel and all
+kernel state stay as they are, so nothing is restarted and no state is lost.
+
+Quick start
+-----------
+
+  cp -r /usr/lib/livepatch/src ~/ksrc       # never edit the bundle itself
+  vim ~/ksrc/kernel.asl                     # change Method (SYIO, ...)
+  livepatch build --src ~/ksrc -o ~/syio.lp SYIO
+  livepatch apply ~/syio.lp                 # prints "applied 'syio' as patch N"
+  livepatch status                          # arena use and applied patches
+  livepatch revert N                        # back to the previous version
+
+Methods are named by their 4-character ASL name (SYIO, or \SYIO). You can list
+several: `livepatch build ... SYIO SYRD`. `--name NAME` sets the patch name
+(default: the output file name without .lp). `livepatch -h` and
+`livepatch build -h` list all the options.
+
+Rules: what you may change
+--------------------------
+
+* Only the bodies of existing methods in the .asl files. A patch cannot add,
+  remove, rename, reorder or resize anything global. That includes a Name,
+  a Method (or its argument count), a Device, an OperationRegion or a Field.
+  The tool compiles your tree and refuses with a diff ("slot map of ... differs")
+  if the slot map changed. Locals (Local0-7) and anything inside the method are
+  fine. If you need new state, reuse an existing object or keep it in Locals.
+* KERN and SSTP are never patchable.
+* boot.c, x86.S, livepatch.c and the other C/assembly files cannot be patched.
+  The tool warns if they differ from the bundle, then ignores them.
+* Put every method you changed on the command line. The tool warns:
+    "methods changed but are not on the command line: X"  -> add X or undo it
+    "X is unchanged"                                       -> nothing to patch
+* The ASL pitfalls still apply: || and && do not short-circuit, and
+  comparisons return Ones (all bits set), not 1.
+
+How build, apply and revert behave
+-----------------------------------
+
+* The first `build` for a kernel also compiles the unmodified src/ with the
+  guest's own iasl/aac/opt/clang. That is the baseline used to detect which
+  methods changed, cached in ~/.cache/livepatch/<build-id>/baseline. The first
+  build therefore compiles the whole kernel twice and takes a while. Later
+  builds compile it once. Build files are in ~/.cache/livepatch/<build-id>/
+  (patch/ and baseline/). ASL errors go to patch/iasl.log, and the tool
+  prints its last 30 lines. aac, opt and clang print errors directly.
+  If the baseline's slot map differs from the running kernel's, the guest
+  toolchain builds the kernel differently from the host. The tool says so and
+  stops. `--no-baseline` skips the baseline (and the changed-method warnings),
+  but the slot map check still runs.
+* A patch is linked for one address: the arena's *next free address* at build
+  time. Apply it before applying anything else. If another patch went in first,
+  apply refuses with "the arena moved on ... rebuild it". Just rebuild.
+* Arena space is never reused (old code may still be running on a stack).
+  Reverting does not free space, and a reverted .lp file cannot be applied
+  again. Rebuild it instead. The arena is about 2 MiB. `livepatch status`
+  shows what is left.
+* Patches stack. Patching SYIO twice makes the second one active. Only the
+  newest patch of a method can be reverted (otherwise EBUSY). Revert in reverse
+  order.
+* Apply and revert switch every CPU at once. Calls already inside the old
+  method finish in the old code, and new calls run the new code.
+* Patches live in memory only. A reboot brings back the kernel on disk. To
+  make a fix permanent, the same edit has to go into the kernel source on the
+  host and the image has to be rebuilt.
+* The kernel logs every apply, revert and rejection on the console (serial).
+  The tool turns the kernel's errno into a sentence. EADDRNOTAVAIL, for
+  example, means "rebuild it".
+
+Testing a fix
+-------------
+
+Write a small C program and compile it with the guest's clang
+(`clang -o t t.c`). Run it before the patch (it should show the bug), apply,
+and run it again. Revert to check the old behaviour returns. Keep a test for
+the methods you did not mean to change too. A patched method replaces the old
+one for every program.
+
+Known bugs left for you (LIVEPATCH.md section 5)
+------------------------------------------------
+
+Both are in Method (SYIO) in kernel.asl, the ioctl syscall:
+* FIONBIO (0x5421) on a pipe returns ENOTTY. Only the AF_INET socket path
+  handles it.
+* TIOCGWINSZ (0x5413) succeeds on regular files, so isatty() is true for them.
+  This is why `python3 script.py` misbehaves and the livepatch wrapper uses
+  `python3 -c`, and why the tool passes -f to opt.
+After fixing them, `python3 /usr/lib/livepatch/livepatch.py status` should
+work like `livepatch status`. Pipes with O_NONBLOCK set through ioctl should
+also work.

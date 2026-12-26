@@ -1,6 +1,8 @@
 #!/bin/sh
 # Build userspace/<suite>/<name>.c (jdk-tests for the Java port, net-tests for
-# networking, firefox-tests for the Firefox port) as a static musl program, boot it as the
+# networking, firefox-tests for the Firefox port, livepatch-tests for
+# livepatching, tty-tests for terminal job control) as a static musl
+# program, boot it as the
 # init module and print its serial output. The test passes when it exits with
 # status zero and prints "PASS". The program is also packed into the
 # initramfs as /bin/<name>.elf, so it can execute itself.
@@ -32,13 +34,20 @@
 # /etc/http-ports and the certificate is /etc/http-ca.pem.
 # "// tcp-fwd: <port>" forwards a free host port to that guest port and runs
 # scripts/tcp-fwd-client.py against it (needs "// net").
+# "// livepatch" boots a LIVEPATCH=1 kernel (see LIVEPATCH.md), built in its
+# own directory so switching does not rebuild the other, with its livepatch
+# bundle in $BOOT_BUILD/livepatch.
+# "// disk-late: <command>" runs a host command from acpi-kernel/ after the
+# kernel is built and before the volume is packed, with BOOT_BUILD (the kernel
+# build directory) and DISK_ROOT (the volume's files) set. Commands are split
+# on whitespace, so point it at a script.
 # Each "// expect: <text>" line must also appear in the serial log.
 # Each "// expect-once: <text>" line must appear on exactly one log line.
 set -eu
 cd "$(dirname "$0")/.."
 name="$1"
 src=
-for suite in jdk-tests net-tests firefox-tests; do
+for suite in jdk-tests net-tests firefox-tests livepatch-tests tty-tests; do
     if [ -f "userspace/$suite/$name.c" ]; then src="userspace/$suite/$name.c"; fi
 done
 [ -n "$src" ] || { echo "no test named $name" >&2; exit 1; }
@@ -89,7 +98,8 @@ clang --target=x86_64-linux-musl $link -O1 -g -Wall -Wextra -Werror \
 fstab=
 drive=
 packages=$(sed -n 's|^// disk: ||p' "$src")
-if [ -n "$packages" ]; then
+late=$(sed -n 's|^// disk-late: ||p' "$src")
+if [ -n "$packages$late" ]; then
     root="$build/$name.root"
     rm -rf "$root"
     mkdir -p "$root"
@@ -120,30 +130,14 @@ if [ -n "$packages" ]; then
             -L"$build/musl-shared/lib" -lc \
             "$(gcc -print-libgcc-file-name)" "$musl/lib/crtn.o" -o "$root/${spec%%=*}"
     done
-    mkdir -p "$root/tmp"
-    chmod 1777 "$root/tmp"
     # The fstab build adds /etc/hosts and /etc/resolv.conf itself.
     extra="$(printf '%s\n' $extra | grep -v "^etc/hosts=\\|^etc/resolv.conf=" | tr '\n' ' ')"
-    size=$(( $(du -sm "$root" | cut -f1) * 3 / 2 + 64 ))
-    rm -f "$build/$name.ext4" "$build/$name.disk"
-    truncate -s "${size}M" "$build/$name.ext4"
-    mkfs.ext4 -q -F -b 4096 -I 256 -O none,filetype,extent -L acpi-test \
-        -d "$root" "$build/$name.ext4"
-    truncate -s "$((size + 2))M" "$build/$name.disk"
-    printf 'label: gpt\nstart=2048, size=%d, type=L\n' $((size * 2048)) |
-        sfdisk --quiet "$build/$name.disk"
-    dd if="$build/$name.ext4" of="$build/$name.disk" bs=1M seek=1 conv=notrunc,sparse status=none
-    rm -f "$build/$name.ext4"
     fstab="$build/$name.fstab"
     mode=ro
-    readonly=on
     if grep -q '^// disk-rw' "$src"; then
         mode=rw
-        readonly=off
     fi
     printf '/dev/vda1 / ext4 %s 0 0\n' "$mode" > "$fstab"
-    drive="-drive if=none,id=test,format=raw,readonly=$readonly,file=$build/$name.disk
-        -device virtio-blk-pci,drive=test,disable-modern=on,queue-size=16"
 fi
 net=
 if grep -q '^// net$' "$src"; then
@@ -200,14 +194,44 @@ fi
 # shellcheck disable=SC2086
 trap '[ -z "$echo_pid" ] || kill $echo_pid 2>/dev/null || true' EXIT
 limit=$(sed -n 's|^// timeout: ||p' "$src")
-make -s BUILD="$build/boot" BOOT_ELF="$build/$name.elf" INITRAMFS_EXTRA="$extra" \
-    INITRAMFS_FSTAB="$fstab" all \
+boot="$build/boot"
+livepatch=0
+if grep -q '^// livepatch$' "$src"; then
+    boot="$build/boot-livepatch"
+    livepatch=1
+fi
+make -s BUILD="$boot" LIVEPATCH="$livepatch" BOOT_ELF="$build/$name.elf" INITRAMFS_EXTRA="$extra" \
+    INITRAMFS_FSTAB="$fstab" all $(if [ "$livepatch" = 1 ]; then echo "$boot/livepatch.stamp"; fi) \
     >"$build/make.log" 2>&1 ||
     { cat "$build/make.log"; exit 1; }
+# The volume is built after the kernel, so "// disk-late" commands can use it.
+if [ -n "$fstab" ]; then
+    for command in $late; do
+        BOOT_BUILD="$boot" DISK_ROOT="$root" sh -ec "$command"
+    done
+    mkdir -p "$root/tmp"
+    chmod 1777 "$root/tmp"
+    size=$(( $(du -sm "$root" | cut -f1) * 3 / 2 + 64 ))
+    rm -f "$build/$name.ext4" "$build/$name.disk"
+    truncate -s "${size}M" "$build/$name.ext4"
+    mkfs.ext4 -q -F -b 4096 -I 256 -O none,filetype,extent -L acpi-test \
+        -d "$root" "$build/$name.ext4"
+    truncate -s "$((size + 2))M" "$build/$name.disk"
+    printf 'label: gpt\nstart=2048, size=%d, type=L\n' $((size * 2048)) |
+        sfdisk --quiet "$build/$name.disk"
+    dd if="$build/$name.ext4" of="$build/$name.disk" bs=1M seek=1 conv=notrunc,sparse status=none
+    rm -f "$build/$name.ext4"
+    readonly=on
+    if grep -q '^// disk-rw' "$src"; then
+        readonly=off
+    fi
+    drive="-drive if=none,id=test,format=raw,readonly=$readonly,file=$build/$name.disk
+        -device virtio-blk-pci,drive=test,disable-modern=on,queue-size=16"
+fi
 log="$build/$name.serial.log"
 rm -f "$log"
 # shellcheck disable=SC2086
-timeout "${limit:-60}" qemu-system-x86_64 -m 4G -boot d -cdrom "$build/boot/acpi-kernel.iso" \
+timeout "${limit:-60}" qemu-system-x86_64 -m 4G -boot d -cdrom "$boot/acpi-kernel.iso" \
     -serial "file:$log" -monitor none -no-reboot -enable-kvm -cpu host -smp "$smp" \
     -display none $drive $net &
 qemu=$!

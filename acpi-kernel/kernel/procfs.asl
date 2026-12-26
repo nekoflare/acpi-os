@@ -140,6 +140,14 @@
         If (!Local0) { Return (Zero) }
         XSTQ (Local0 + VNDA, XADR (PCVR))
         XSTQ (Local0 + VNSZ, SizeOf (PCVR) - One)
+        // Livepatching (LIVEPATCH.md), only in kernels built with LIVEPATCH=1.
+        If (XLPE ())
+        {
+            If (!PCNO (PCRT, "kallsyms", Zero, 19) || !PCNO (PCRT, "livepatch", Zero, 20))
+            {
+                Return (Zero)
+            }
+        }
         Local0 = PCNO (PCRT, "cpuinfo", 8, One)
         If (!Local0) { Return (Zero) }
         Local2 = VALL (XCPU () * PGSZ, WRIT)
@@ -387,6 +395,7 @@
         If (Arg0)
         {
             Local0 = 0x52 // R
+            If (XVWD (Arg1 + PRJS, Ones) & JCSB) { Return (0x54) } // T
             If (XVWD (Arg1 + PRWT, Ones)) { Return (0x53) }
             If (PCBK (Arg0, SLHD) || PCBK (Arg0, PLHD) || PCBK (Arg0, SKWH) || PCBK (Arg0, KRHD) ||
                 PCBK (Arg0, FXHD))
@@ -410,7 +419,7 @@
         Local3 = Zero
         If (Local2) { Local3 = XVWD (Local2 + PRID, Ones) }
         Local1 = PCVL (Local1 + One, Local3)
-        Local1 = PCVL (PCVL (Local1, UPID), UPID)
+        Local1 = PCVL (PCVL (Local1, XVWD (Arg1 + PRPG, Ones)), XVWD (Arg1 + PRSI, Ones))
         Local1 = PCAT (Local1, " 0 0 0 0 0 0 0")
         Local1 = PCVL (Local1, PCNS (XVWD (Arg1 + PRTM, Ones)) / 10000000)
         Local1 = PCVL (Local1, PCNS (XVWD (Arg1 + PRSY, Ones)) / 10000000)
@@ -630,6 +639,63 @@
             Return (256)
         }
         Return (Zero)
+    }
+
+    // Every task runs as root: there are no per-task credentials yet, and
+    // getuid, geteuid, getgid and getegid all return 0. Root-only interfaces
+    // check this, so they pick up real credentials when tasks get them.
+    Method (UEID, 1, NotSerialized)
+    {
+        Return (Zero)
+    }
+
+    // The livepatch procfs kind of node Arg0 (19 /proc/kallsyms, 20
+    // /proc/livepatch), or zero for any other node.
+    Method (LPKD, 1, NotSerialized)
+    {
+        If (!Arg0) { Return (Zero) }
+        If (XVWD (Arg0 + VNTY, Ones)) { Return (Zero) }
+        Local0 = XVWD (Arg0 + VNPR, Ones)
+        If (Local0 == 19 || Local0 == 20) { Return (Local0) }
+        Return (Zero)
+    }
+
+    // Generate /proc/kallsyms (Arg1 19) or /proc/livepatch (20) for open
+    // description Arg0 into a buffer of its own, as PCMP does: data pointer
+    // at +32, allocation size at +48. Returns the text length.
+    Method (LPGN, 2, NotSerialized)
+    {
+        If (Arg1 == 19) { Local0 = XLPK (Zero, Zero) }
+        Else { Local0 = XLPS (Zero, Zero) }
+        If (!Local0) { Return (Zero) }
+        Local1 = VALL (Local0, WRIT)
+        If (!Local1) { Return (Zero) }
+        XSTQ (Arg0 + 32, Local1)
+        XSTQ (Arg0 + 48, Local0)
+        If (Arg1 == 19) { Return (XLPK (Local1, Local0)) }
+        Return (XLPS (Local1, Local0))
+    }
+
+    // write() of Arg2 bytes at user Arg1 to /proc/livepatch by task Arg0:
+    // one complete patch blob or the command "revert <id>". kernel/livepatch.c
+    // validates it and logs every rejection to the console.
+    Method (LPWR, 3, NotSerialized)
+    {
+        If (UEID (Arg0)) { Return (Zero - 13) } // EACCES
+        If (!Arg2) { Return (Zero) }
+        Local0 = XLPA (Arg2)
+        If (Local0) { Return (Local0) } // E2BIG
+        Local0 = VALL (Arg2, WRIT)
+        If (!Local0) { Return (Zero - 12) } // ENOMEM
+        If (!UCPY (Arg0, Local0, Arg1, Arg2))
+        {
+            VUNM (Local0, Arg2)
+            Return (Zero - 14) // EFAULT
+        }
+        Local1 = XLPW (Local0, Arg2)
+        VUNM (Local0, Arg2)
+        If (Local1) { Return (Local1) }
+        Return (Arg2)
     }
 
     Method (PCIR, 2, NotSerialized)
@@ -937,7 +1003,7 @@
             Increment (Local1)
         }
         XSTQ (Local0 + 32, PTOT * PGSZ)
-        XSTQ (Local0 + 40, (PTOT - PUSE) * PGSZ)
+        XSTQ (Local0 + 40, PAVL () * PGSZ)
         Local2 = PCNT ()
         If (Local2 > 65535) { Local2 = 65535 }
         XSTQ (Local0 + 80, Local2)
@@ -997,7 +1063,7 @@
     // Free pages and the file cache (vfs-cache.asl) are the reclaimable memory.
     Method (MGEN, 1, NotSerialized)
     {
-        Local0 = (PTOT - PUSE) * (PGSZ / 1024)
+        Local0 = PAVL () * (PGSZ / 1024)
         Local1 = MLIN (Arg0, MTOT, PTOT * (PGSZ / 1024))
         Local1 = MLIN (Local1, MFRE, Local0)
         Local1 = MLIN (Local1, MAVL, Local0 + VCPC * (PGSZ / 1024))

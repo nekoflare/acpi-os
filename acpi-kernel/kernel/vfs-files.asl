@@ -202,7 +202,7 @@
         If (Local3 && XVWD (Local2 + VNRF, Ones)) { Return (Zero - 16) }
         EXVL = XVWD (Local2 + VNFS, Ones)
         // Fast symlink targets live in i_block, not an extent tree.
-        If (!(XVWD (Local2 + VNTY, Ones) == 10 && XVWD (Local2 + VNSZ, Ones) <= 60) &&
+        If (!(XVWD (Local2 + VNTY, Ones) == 10 && XVWD (Local2 + VNSZ, Ones) < 60) &&
             EXEC (EXIR (XVWD (Local2 + VNFO, Ones))) == Ones) { Return (Zero - 95) }
         Local4 = VCMZ (Local2)
         If (Local4) { Return (Local4) }
@@ -238,11 +238,150 @@
     {
         Local0 = UENT (Arg0, Arg1, 0xFFFFFF9C)
         If (Local0 >= Zero - 4095) { Return (Local0) }
-        If (XVWD (Local0 + VNTY, Ones) != 4) { Return (Zero - 20) }
+        Return (VSWD (Arg0, Local0))
+    }
+
+    // fchdir: the directory an open descriptor names.
+    Method (VFCD, 2, NotSerialized)
+    {
+        Local0 = UFDL (Arg0, Arg1 & 0xFFFFFFFF)
+        If (!Local0) { Return (Zero - 9) } // EBADF
+        Local0 = XVWD (Local0, Ones)
+        If (SKLK (Local0) || Local0 == XADR (MFND)) { Return (Zero - 20) }
+        Return (VSWD (Arg0, Local0))
+    }
+
+    Method (VSWD, 2, NotSerialized)
+    {
+        If (XVWD (Arg1 + VNTY, Ones) != 4) { Return (Zero - 20) } // ENOTDIR
         Local1 = VCWD (Arg0)
-        VREF (Local0)
-        XSTQ (TGRL (Arg0) + TSWD, Local0)
+        VREF (Arg1)
+        XSTQ (TGRL (Arg0) + TSWD, Arg1)
         VREL (Local1)
+        Return (Zero)
+    }
+
+    // link and linkat. Each node is both a name and the page cache of its
+    // inode, so a second name for an inode would cache a diverging copy.
+    // The new name instead gets a fresh inode holding a copy of the data
+    // and mode. Extractors (apk's tzdata aliases) and link-based lock files
+    // only need the name to appear with the contents, or EEXIST.
+    // Arg1/Arg2 old dirfd/path, Arg3/Arg4 new dirfd/path, Arg5 flags.
+    Method (VLNK, 6, NotSerialized)
+    {
+        If (Arg5 & ~0x1400) { Return (Zero - 22) }
+        Local0 = Zero
+        If (Arg5 & 0x1000) // AT_EMPTY_PATH
+        {
+            Local1 = UPHY (Arg0, Arg2, Zero)
+            If (!Local1) { Return (Zero - 14) }
+            If (!XBYT (Local1))
+            {
+                Local1 = UFDL (Arg0, Arg1 & 0xFFFFFFFF)
+                If (!Local1) { Return (Zero - 9) }
+                Local0 = XVWD (Local1, Ones)
+                If (SKLK (Local0) || Local0 == XADR (MFND)) { Return (Zero - 18) }
+            }
+        }
+        If (!Local0)
+        {
+            Local1 = 2 // O_NOFOLLOW for the final component
+            If (Arg5 & 0x400) { Local1 = Zero } // AT_SYMLINK_FOLLOW
+            Local0 = UPRS (Arg0, Arg2, Arg1, Local1)
+            If (Local0 >= Zero - 4095) { Return (Local0) }
+        }
+        Local6 = XVWD (Local0 + VNTY, Ones)
+        If (Local6 == 4) { Return (Zero - 1) } // EPERM: directories
+        If (Local6 != 8 && Local6 != 10) { Return (Zero - 1) }
+        If (!XVWD (Local0 + VNFS, Ones) || !XVWD (Local0 + VNFO, Ones)) { Return (Zero - 18) } // EXDEV
+        If (!XVWD (Local0 + VNPA, Ones)) { Return (Zero - 2) } // unlinked
+        Local7 = XVWD (Local0 + VNMD, Ones) & 0xFFF
+        If (Local6 == 10)
+        {
+            If (!XVWD (Local0 + VNDA, Ones))
+            {
+                EXVL = XVWD (Local0 + VNFS, Ones)
+                If (!EXSL (Local0, XVWD (Local0 + VNFO, Ones))) { Return (Zero - 5) }
+            }
+            Local7 = 0x1FF
+        }
+        Local2 = UPAR (Arg0, Arg3, Arg4)
+        If (Local2 == Zero - 16) { Return (Zero - 17) }
+        If (Local2 >= Zero - 4095) { Return (Local2) }
+        If (SHMT (VBNM, VBLN, ".") || SHMT (VBNM, VBLN, "..") ||
+            VFIN (Local2, VBNM, VBLN)) { Return (Zero - 17) }
+        If (VBTR) { Return (Zero - 2) }
+        If (!VMUT (Local2)) { Return (Zero - 30) }
+        If (XVWD (Local2 + VNFS, Ones) != XVWD (Local0 + VNFS, Ones)) { Return (Zero - 18) }
+        Local5 = XVWD (Local0 + VNSZ, Ones)
+        Local3 = VNOD (Local2, VBNM, VBLN, Local6)
+        If (!Local3) { Return (Zero - 12) }
+        If (Local6 == 10)
+        {
+            // As VSLK: the target string is written with the inode.
+            Local4 = (Local5 + PGSZ - One) & ~(PGSZ - One)
+            Local1 = VALL (Local4, WRIT)
+            If (!Local1)
+            {
+                VDET (Local2, Local3)
+                VDIS (Local3)
+                Return (Zero - 12)
+            }
+            XMOV (Local1, XVWD (Local0 + VNDA, Ones), Local5)
+            XSTQ (Local3 + VNDA, Local1)
+            XSTQ (Local3 + VNCP, Local4)
+            XSTQ (Local3 + VNSZ, Local5)
+            Local4 = EXCR (Local3, 0xA000 | Local7)
+            If (Local4)
+            {
+                VDET (Local2, Local3)
+                VDIS (Local3)
+                Return (Local4)
+            }
+            Local4 = EXSV (Local3)
+            If (Local4)
+            {
+                EXUL (Local2, Local3)
+                VDEL (Local2, Local3)
+                Return (Local4)
+            }
+            Return (Zero)
+        }
+        Local4 = EXCR (Local3, 0x8000 | Local7)
+        If (Local4)
+        {
+            VDET (Local2, Local3)
+            VDIS (Local3)
+            Return (Local4)
+        }
+        // From here the name exists; a failed copy unlinks it again.
+        Local4 = Zero
+        If (Local5)
+        {
+            If (!VGRW (Local3, Local5) || !EXDM (Local3, Zero, Zero)) { Local4 = Zero - 12 }
+        }
+        Local1 = Zero
+        While (!Local4 && Local1 < Local5)
+        {
+            Local6 = Local5 - Local1
+            If (Local6 > PGSZ) { Local6 = PGSZ }
+            // The destination page goes dirty before the source page is
+            // read, so populating the source cannot evict it.
+            Local4 = VENS (Local3, Local1, Local6, One)
+            If (Local4) { Break }
+            EXDM (Local3, Local1 / PGSZ, Local1 / PGSZ + One)
+            Local4 = VENS (Local0, Local1, Local6, Zero)
+            If (Local4) { Break }
+            XMOV (XVWD (Local3 + VNDA, Ones) + Local1,
+                XVWD (Local0 + VNDA, Ones) + Local1, Local6)
+            Local1 += Local6
+        }
+        If (Local4)
+        {
+            If (!EXUL (Local2, Local3)) { VDEL (Local2, Local3) }
+            Return (Local4)
+        }
+        XSTQ (Local3 + VNSZ, Local5)
         Return (Zero)
     }
 
@@ -398,7 +537,7 @@
             If (!XVWD (Local4 + VNFO, Ones)) { Return (Zero - 30) }
             If (XVWD (Local3 + VNFS, Ones) != XVWD (Local4 + VNFS, Ones)) { Return (Zero - 16) }
             EXVL = XVWD (Local3 + VNFS, Ones)
-            If (!(XVWD (Local4 + VNTY, Ones) == 10 && XVWD (Local4 + VNSZ, Ones) <= 60) &&
+            If (!(XVWD (Local4 + VNTY, Ones) == 10 && XVWD (Local4 + VNSZ, Ones) < 60) &&
                 EXEC (EXIR (XVWD (Local4 + VNFO, Ones))) == Ones) { Return (Zero - 95) }
             If (Local5 && XVWD (Local4 + VNCH, Ones)) { Return (Zero - 39) }
             If (Local5 && XVWD (Local4 + VNRF, Ones)) { Return (Zero - 16) }

@@ -290,6 +290,16 @@ XORG_ALPINE_FILES := opt/alpine=$(XORG_ALPINE)/root bin/firefox-probe=config/fir
 	etc/fonts/firefox.conf=config/firefox-fonts.conf \
 	opt/alpine/usr/lib/firefox-esr/browser/defaults/preferences/acpi-os.js=config/firefox-prefs.js \
 	etc/ld-musl-x86_64.path=config/ld-musl-x86_64.path
+# Alpine's package manager on / with Alpine's repositories (recipes/apk-tools,
+# config/apk). Alpine packages are musl binaries for the Linux ABI, so they run
+# as is; they land in /usr/bin, /sbin and /usr/sbin, which config/bashrc adds
+# to PATH. Alpine files replace ours where both ship one (musl, busybox, ...).
+XORG_APK_DEPS := $(XORG_BUILD)/apk-tools/apk $(XORG_BUILD)/apk-tools/libapk.so.3.0.0 \
+	config/apk-wrapper config/apk/repositories $(wildcard config/apk/keys/*.pub)
+XORG_APK_FILES := bin/apk=config/apk-wrapper usr/lib/apk-tools/apk=$(XORG_BUILD)/apk-tools/apk \
+	usr/lib/libapk.so.3.0.0=$(XORG_BUILD)/apk-tools/libapk.so.3.0.0 \
+	etc/apk/repositories=config/apk/repositories \
+	$(foreach key,$(wildcard config/apk/keys/*.pub),etc/apk/keys/$(notdir $(key))=$(key))
 # Web browser: NetSurf's framebuffer frontend in an X11 window (recipes/netsurf).
 XORG_NETSURF_DEPS := $(XORG_BUILD)/netsurf $(XORG_BUILD)/netsurf-res
 XORG_NETSURF_FILES := bin/netsurf=$(XORG_BUILD)/netsurf usr/share/netsurf=$(XORG_BUILD)/netsurf-res
@@ -307,6 +317,8 @@ $(eval $(call jinx_artifact,$(XORG_BUILD)/tls/ca-certificates.crt,ca-certificate
 
 busybox: $(XORG_BUILD)/busybox
 
+$(eval $(call jinx_artifact,$(XORG_BUILD)/apk-tools/apk,apk-tools,usr/bin/apk))
+$(eval $(call jinx_artifact,$(XORG_BUILD)/apk-tools/libapk.so.3.0.0,apk-tools,usr/lib/libapk.so.3.0.0))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/nsxiv,nsxiv,usr/bin/nsxiv))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/screenshot,screenshot,usr/bin/screenshot))
 $(eval $(call jinx_artifact,$(XORG_BUILD)/netsurf,netsurf,usr/bin/netsurf-fb))
@@ -417,9 +429,21 @@ $(DWM_BUILD)/dwm-font.ttf: $(DWM_FONT)
 endif
 endif
 
+# The desktop image is where an in-guest session livepatches the kernel: the
+# `livepatch` tool and the bundle matching its kernel (kernel/build.mk) are
+# in /usr/lib/livepatch.
+XORG_LIVEPATCH ?= 1
+xorg_livepatch_on := $(filter 1,$(XORG_LIVEPATCH))
+XORG_LIVEPATCH_DEPS := $(if $(xorg_livepatch_on),$(XORG_DESKTOP_BUILD)/livepatch.stamp config/livepatch)
+XORG_LIVEPATCH_FILES := $(if $(xorg_livepatch_on),usr/lib/livepatch=$(XORG_DESKTOP_BUILD)/livepatch bin/livepatch=config/livepatch)
+
 ifneq ($(BUILD),$(XORG_DESKTOP_BUILD))
+# One sub-make builds the kernel and its bundle, so they cannot race.
 $(XORG_DESKTOP_BUILD)/kernel.elf: kernel-build-force
-	$(MAKE) BUILD="$(XORG_DESKTOP_BUILD)" INITRAMFS_FSTAB=config/fstab-xorg "$@"
+	$(MAKE) BUILD="$(XORG_DESKTOP_BUILD)" INITRAMFS_FSTAB=config/fstab-xorg LIVEPATCH=$(XORG_LIVEPATCH) "$@" \
+		$(if $(xorg_livepatch_on),"$(XORG_DESKTOP_BUILD)/livepatch.stamp")
+
+$(XORG_DESKTOP_BUILD)/livepatch.stamp: $(XORG_DESKTOP_BUILD)/kernel.elf ;
 
 endif
 
@@ -434,9 +458,9 @@ $(XORG_BUILD)/hello-dynamic: userspace/hello-dynamic.c $(XORG_MUSL_SHARED)
 		"$$(gcc -print-libgcc-file-name)" "$(XORG_BUILD)/musl-shared/lib/crtn.o" -o $@
 
 $(XORG_DISK): scripts/pack-xorg-disk.sh $(XORG_DESKTOP_BUILD)/kernel.elf $(LIMINE_DIR)/BOOTX64.EFI \
-	$(XORG_DISK_CONFIG) $(XORG_APPS) $(XORG_BUILD)/uacpi-tests config/uacpi-run-tests config/bashrc $(XORG_BUILD)/python-lib $(XORG_BUILD)/lite-xl-data $(XORG_BUILD)/openjdk $(XORG_BUILD)/libasound.so.2 $(BASH_BUILD)/bash.elf $(XORG_BUILD)/git-upload-pack $(XORG_BUILD)/git-remote-http $(XORG_BUILD)/git-template-description $(XORG_DATA) $(XORG_BUILD)/magic.mgc $(XORG_BUILD)/XCalc.ad $(XORG_BUILD)/clang-resource $(XORG_BUILD)/libc-include $(XORG_BUILD)/musl-runtime config/clang.cfg config/pthread-test.c $(XORG_BUILD)/pci.ids config/picom.conf config/lua-test.lua config/sqlite3-test.sh config/acpi-example.asl config/python-test.py config/python-static-modules.txt $(XORG_WALLPAPER) $(XORG_WALLPAPER_CREDIT) $(XORG_TERMINFO) $(XORG_COREUTILS) $(XORG_FONT) $(addprefix $(XORG_BUILD)/,$(XORG_DEJAVU_FONTS)) $(XORG_MUSL_SHARED) $(XORG_BUILD)/hello-dynamic $(XORG_GL_DEPS) $(XORG_LWJGL_DEPS) $(XORG_MINECRAFT_DEPS) $(XORG_CLAUDE_DEPS) $(XORG_TLS_DEPS) $(XORG_NETSURF_DEPS) $(XORG_ALPINE_DEPS) catflare.gif Makefile
+	$(XORG_DISK_CONFIG) $(XORG_APPS) $(XORG_BUILD)/uacpi-tests config/uacpi-run-tests config/bashrc $(XORG_BUILD)/python-lib $(XORG_BUILD)/lite-xl-data $(XORG_BUILD)/openjdk $(XORG_BUILD)/libasound.so.2 $(BASH_BUILD)/bash.elf $(XORG_BUILD)/git-upload-pack $(XORG_BUILD)/git-remote-http $(XORG_BUILD)/git-template-description $(XORG_DATA) $(XORG_BUILD)/magic.mgc $(XORG_BUILD)/XCalc.ad $(XORG_BUILD)/clang-resource $(XORG_BUILD)/libc-include $(XORG_BUILD)/musl-runtime config/clang.cfg config/pthread-test.c $(XORG_BUILD)/pci.ids config/picom.conf config/lua-test.lua config/sqlite3-test.sh config/acpi-example.asl config/python-test.py config/python-static-modules.txt $(XORG_WALLPAPER) $(XORG_WALLPAPER_CREDIT) $(XORG_TERMINFO) $(XORG_COREUTILS) $(XORG_FONT) $(addprefix $(XORG_BUILD)/,$(XORG_DEJAVU_FONTS)) $(XORG_MUSL_SHARED) $(XORG_BUILD)/hello-dynamic $(XORG_GL_DEPS) $(XORG_LWJGL_DEPS) $(XORG_MINECRAFT_DEPS) $(XORG_CLAUDE_DEPS) $(XORG_LIVEPATCH_DEPS) $(XORG_TLS_DEPS) $(XORG_NETSURF_DEPS) $(XORG_ALPINE_DEPS) $(XORG_APK_DEPS) catflare.gif Makefile
 	sh $< "$@" "$(XORG_DESKTOP_BUILD)/kernel.elf" "$(LIMINE_DIR)/BOOTX64.EFI" \
-		"$(XORG_DISK_CONFIG)" $(call guest_bins,$(XORG_APPS)) $(XORG_BASH) $(XORG_DATA) $(XORG_PICOM_CONFIG) $(XORG_CONKY_CONFIG) .bashrc=config/bashrc $(XORG_LUA_TEST) $(XORG_IASL_EXAMPLE) $(XORG_UACPI_TESTS) bin/uacpi-run-tests=config/uacpi-run-tests bin/sqlite3-test=config/sqlite3-test.sh $(XORG_PYTHON_LIB) $(XORG_PYTHON_TEST) $(XORG_PYTHON_MARKER) $(XORG_FILE_MAGIC) $(XORG_XCALC_APPDEFAULTS) $(XORG_CLANG_FILES) $(XORG_DYNAMIC_FILES) $(XORG_PCI_IDS) $(XORG_LITE_XL_DATA) $(XORG_JDK_FILES) $(XORG_GL_FILES) $(XORG_LWJGL_FILES) $(XORG_MINECRAFT_FILES) $(XORG_CLAUDE_FILES) $(XORG_TLS_FILES) $(XORG_NETSURF_FILES) $(XORG_ALPINE_FILES) $(XORG_WALLPAPER_FILES) usr/libexec/git-core/git-upload-pack=$(XORG_BUILD)/git-upload-pack usr/libexec/git-core/git-remote-http=$(XORG_BUILD)/git-remote-http 'usr/libexec/git-core/git-remote-https->git-remote-http' usr/share/git-core/templates/description=$(XORG_BUILD)/git-template-description usr/share/terminfo/s/st-256color=$(XORG_TERMINFO) \
+		"$(XORG_DISK_CONFIG)" $(call guest_bins,$(XORG_APPS)) $(XORG_BASH) $(XORG_DATA) $(XORG_PICOM_CONFIG) $(XORG_CONKY_CONFIG) .bashrc=config/bashrc $(XORG_LUA_TEST) $(XORG_IASL_EXAMPLE) $(XORG_UACPI_TESTS) bin/uacpi-run-tests=config/uacpi-run-tests bin/sqlite3-test=config/sqlite3-test.sh $(XORG_PYTHON_LIB) $(XORG_PYTHON_TEST) $(XORG_PYTHON_MARKER) $(XORG_FILE_MAGIC) $(XORG_XCALC_APPDEFAULTS) $(XORG_CLANG_FILES) $(XORG_DYNAMIC_FILES) $(XORG_PCI_IDS) $(XORG_LITE_XL_DATA) $(XORG_JDK_FILES) $(XORG_GL_FILES) $(XORG_LWJGL_FILES) $(XORG_MINECRAFT_FILES) $(XORG_CLAUDE_FILES) $(XORG_LIVEPATCH_FILES) $(XORG_TLS_FILES) $(XORG_NETSURF_FILES) $(XORG_ALPINE_FILES) $(XORG_APK_FILES) $(XORG_WALLPAPER_FILES) usr/libexec/git-core/git-upload-pack=$(XORG_BUILD)/git-upload-pack usr/libexec/git-core/git-remote-http=$(XORG_BUILD)/git-remote-http 'usr/libexec/git-core/git-remote-https->git-remote-http' usr/share/git-core/templates/description=$(XORG_BUILD)/git-template-description usr/share/terminfo/s/st-256color=$(XORG_TERMINFO) \
 		$(XORG_COREUTILS_FILES) \
 		fonts/dwm-font.ttf="$(XORG_FONT)" $(XORG_FONT_FILES) catflare.gif=catflare.gif
 

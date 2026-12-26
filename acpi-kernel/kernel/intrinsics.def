@@ -28,6 +28,21 @@ XFLS asm 0 "movq %cr3, %rax; movq %rax, %cr3" "={rax},~{memory}"
 # Physical memory, paging, and devices.
 XMEM call 2 acpi_read_memory
 XMAP call 2 acpi_page_range
+# Physical frontier shared with the kernel heap (boot.c).
+XPBM call 2 acpi_page_bump
+XPBX call 1 acpi_page_bump_block
+XHPG call 0 acpi_heap_pages
+XPAL call 0 acpi_page_alloc
+XPFR call 1 acpi_page_free
+XPUS call 0 acpi_pages_used
+XZFL call 0 acpi_zero_fill
+XZPG call 0 acpi_zero_page
+XWKA call 0 acpi_wake_all
+XWKB call 1 acpi_wake_bits
+XWKT call 1 acpi_wake_take
+XWKP call 0 acpi_wake_pending
+XWKQ call 1 acpi_wake_queue
+XWKD call 0 acpi_wake_dequeue
 XCR3 call 0 acpi_page_root
 XPIO call 3 acpi_port_io
 XCNQ call 2 acpi_console_queue
@@ -68,6 +83,15 @@ XSTP call 0 acpi_schedule_step
 XSUL call 0 acpi_scheduler_unlock
 XSLK call 0 acpi_scheduler_lock
 XLKP call 1 acpi_lock_profile
+# Unlocked ASL regions: If (XUEN ()) { ...; XULV () } Else { XSLK () ...; XSUL () }
+XUEN call 0 acpi_unlocked_enter
+XULV call 0 acpi_unlocked_leave
+# Subsystem locks by constant ID (0-15): take them after the scheduler lock,
+# in increasing ID; never XSLK while holding one. Violations print LOCKORDER.
+XSBL call 1 acpi_subsystem_lock
+XSBU call 1 acpi_subsystem_unlock
+XSBN call 1 acpi_subsystem_lock_nested
+XFFC call 1 acpi_fast_fault_done
 XKGN call 0 acpi_kernel_mapping_changed
 XWAI call 1 acpi_wait_irq
 XRUN call 5 acpi_run_task
@@ -82,3 +106,10 @@ XBFS call 0 acpi_blk_flush_seq
 XBFC call 1 acpi_blk_flush_done
 XBEV call 0 acpi_blk_events
 XBPL call 0 acpi_blk_poll
+
+# Livepatching (kernel/livepatch.c). Absent unless built with LIVEPATCH=1.
+XLPE call 0 acpi_livepatch_enabled pure
+XLPA call 1 acpi_livepatch_admit
+XLPK call 2 acpi_livepatch_kallsyms
+XLPS call 2 acpi_livepatch_status
+XLPW call 2 acpi_livepatch_write

@@ -1,0 +1,51 @@
+version=3.0.12
+revision=1
+cross_compile=yes
+tarball_url="https://gitlab.alpinelinux.org/alpine/apk-tools/-/archive/v3.0.12/apk-tools-v3.0.12.tar.gz"
+tarball_sha256=23c761663a0a754a599b3fbf99624364522aed19f0d08439658d7938234de81d
+builddeps="musl-cxx zlib zlib-shared openssl"
+imagedeps="meson ninja-build"
+
+# Alpine's package manager, dynamically linked against the shared OpenSSL and
+# zlib (see the curl recipe). The desktop image configures it for Alpine's
+# own repositories with / as the root (config/apk); the kernel is
+# Linux-compatible and the image's libc is musl, so Alpine binaries run as is.
+# No lua (built-in help), scdoc (man pages) or zstd.
+configure() {
+    local toolchain="$sysroot/opt/acpi-musl-cxx/bin"
+    local cpu_flags
+    cpu_flags=$(printf "'%s', " $APP_CPU_FLAGS)
+    cat > cross.ini <<EOT
+[binaries]
+c = '$toolchain/x86_64-buildroot-linux-musl-gcc'
+ar = '$toolchain/x86_64-buildroot-linux-musl-ar'
+strip = '$toolchain/x86_64-buildroot-linux-musl-strip'
+pkg-config = 'pkg-config'
+
+[built-in options]
+c_args = [$cpu_flags]
+c_link_args = ['-Wl,-rpath-link,$sysroot/usr/lib']
+
+[properties]
+pkg_config_libdir = ['$sysroot/usr/lib/pkgconfig', '$sysroot/usr/share/pkgconfig']
+sys_root = '$sysroot'
+
+[host_machine]
+system = 'linux'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+EOT
+    meson setup obj "$source_dir" --cross-file cross.ini --prefix=/usr --libdir=lib \
+        --sysconfdir=/etc --buildtype=release -Darch=x86_64 \
+        -Dcrypto_backend=openssl -Durl_backend=libfetch -Dzstd=disabled \
+        -Dhelp=disabled -Ddocs=disabled -Dlua=disabled -Dpython=disabled -Dtests=disabled
+}
+build() { meson compile -C obj -j"$parallelism"; }
+package() {
+    DESTDIR="$dest_dir" meson install -C obj --no-rebuild
+    rm -rf "$dest_dir/usr/include" "$dest_dir/usr/lib/pkgconfig" "$dest_dir/usr/share"
+    rm -f "$dest_dir"/usr/lib/*.a
+    "$sysroot/opt/acpi-musl-cxx/bin/x86_64-buildroot-linux-musl-strip" --strip-unneeded \
+        "$dest_dir"/usr/lib/libapk.so.* "$dest_dir"/usr/*bin/apk
+}

@@ -805,7 +805,7 @@
         // Fast symlink targets live in i_block and own no data blocks.
         Local2 = EXIR (Arg0)
         If (Local2 && (ELWD (Local2, Zero, 2) & 0xF000) == 0xA000 &&
-            ELWD (Local2, 4, 4) <= 60)
+            ELWD (Local2, 4, 4) <= 60 && !ELWD (Local2, 28, 4))
         {
             // No EXSZ: i_block is the target, not an extent tree.
         }
@@ -893,7 +893,8 @@
         Return (One)
     }
 
-    // Publish a symlink's cached target. Fast targets occupy i_block;
+    // Publish a symlink's cached target. Fast targets (under 60 bytes, so
+    // i_block keeps a NUL as e2fsck and Linux require) occupy i_block;
     // longer targets use the same extent blocks as regular files.
     Method (EXSV, 1, NotSerialized)
     {
@@ -901,7 +902,7 @@
         Local0 = EXIR (XVWD (Arg0 + VNFO, Ones))
         If (!Local0 || (ELWD (Local0, Zero, 2) & 0xF000) != 0xA000) { Return (Zero - 5) }
         Local1 = XVWD (Arg0 + VNSZ, Ones)
-        If (Local1 <= 60)
+        If (Local1 < 60)
         {
             Local2 = Local0 + 40
             Local3 = Zero

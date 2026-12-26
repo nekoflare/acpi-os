@@ -1,4 +1,17 @@
 KERNEL_FLAGS := -O2 -mcmodel=kernel -mno-red-zone -mgeneral-regs-only -fno-pic
+
+# LIVEPATCH=1 builds a kernel whose AML methods can be replaced at run time
+# (see LIVEPATCH.md). Method implementations stay weak and out of line, each
+# starts with a 5-byte NOP, every function gets its own section so a single
+# method can be extracted, and the image carries a patch arena and build ID.
+LIVEPATCH ?= 0
+comma := ,
+livepatch_on := $(filter 1,$(LIVEPATCH))
+AAC_LIVEPATCH_FLAGS := $(if $(livepatch_on),--emit-layout $(BUILD)/layout.txt)
+OPT_PUBLIC_API := aml_context_create_with_host,aml_context_fork,aml_unlocked_enter,aml_unlocked_leave,aml_collection_skips,aml_KERN,aml_SSTP,aml_interrupt_BRKP$(if $(livepatch_on),$(comma)aml.impl.*)
+AML_CODEGEN_FLAGS := $(KERNEL_FLAGS)$(if $(livepatch_on), -ffunction-sections -fdata-sections) -Xclang -disable-llvm-passes
+LD_LIVEPATCH_FLAGS := $(if $(livepatch_on),--build-id=sha1)
+LIVEPATCH_OBJECTS := $(BUILD)/livepatch.o $(if $(livepatch_on),$(BUILD)/livepatch-arena.o)
 BOOT_FLAGS := $(KERNEL_FLAGS) -std=c17 -ffreestanding -fno-stack-protector -Wall -Wextra -Werror
 
 $(BUILD):
@@ -29,16 +42,27 @@ copy-aml: $(BUILD)/kernel.aml
 # LZCNT, and POPCNT, and the general-registers-only flags keep SIMD out.
 AML_MARCH ?= x86-64-v3
 
-$(BUILD)/linked.ll: $(BUILD)/kernel.aml kernel/intrinsics.def kernel/build.mk ../Cargo.toml ../Cargo.lock $(wildcard ../src/*) | $(BUILD)
-	AMLAOT_CLANG="$(CLANG)" AMLAOT_RUNTIME_CFLAGS="$(if $(AML_MARCH),-march=$(AML_MARCH))" cargo run --locked --manifest-path ../Cargo.toml -- --emit-llvm --freestanding --intrinsics kernel/intrinsics.def $< > $@
+# The AML pipeline's flags, also written to the livepatch bundle so the guest
+# tool compiles patches exactly as the running kernel was compiled.
+AAC_FLAGS := --emit-llvm --freestanding $(if $(livepatch_on),--patchable)
+AML_RUNTIME_CFLAGS := $(if $(AML_MARCH),-march=$(AML_MARCH))
+OPT_FLAGS := -force-attribute=noredzone '-internalize-public-api-list=$(OPT_PUBLIC_API)' \
+	'-passes=forceattrs,internalize,always-inline,default<O2>,globaldce,verify'
 
-$(BUILD)/kernel.bc: $(BUILD)/linked.ll kernel/build.mk
-	$(OPT) -force-attribute=noredzone -internalize-public-api-list=aml_context_create_with_host,aml_KERN,aml_SSTP,aml_interrupt_BRKP \
-		-passes='forceattrs,internalize,always-inline,default<O2>,globaldce,verify' $< -o $@
+# Rebuild everything LIVEPATCH affects when it changes for this BUILD.
+$(BUILD)/livepatch.config: kernel-build-force | $(BUILD)
+	@printf '%s\n' "$(livepatch_on)" > "$@.tmp"
+	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
+
+$(BUILD)/linked.ll $(if $(livepatch_on),$(BUILD)/layout.txt) &: $(BUILD)/kernel.aml kernel/intrinsics.def kernel/build.mk $(BUILD)/livepatch.config ../Cargo.toml ../Cargo.lock $(wildcard ../src/*) | $(BUILD)
+	AMLAOT_CLANG="$(CLANG)" AMLAOT_RUNTIME_CFLAGS="$(AML_RUNTIME_CFLAGS)" cargo run --locked --manifest-path ../Cargo.toml -- $(AAC_FLAGS) $(AAC_LIVEPATCH_FLAGS) --intrinsics kernel/intrinsics.def $< > $(BUILD)/linked.ll
+
+$(BUILD)/kernel.bc: $(BUILD)/linked.ll kernel/build.mk $(BUILD)/livepatch.config
+	$(OPT) $(OPT_FLAGS) $< -o $@
 
 # kernel.bc is already optimized; run only code generation here.
-$(BUILD)/aml.o: $(BUILD)/kernel.bc kernel/build.mk
-	$(CLANG) $(KERNEL_FLAGS) -Xclang -disable-llvm-passes -c $< -o $@
+$(BUILD)/aml.o: $(BUILD)/kernel.bc kernel/build.mk $(BUILD)/livepatch.config
+	$(CLANG) $(AML_CODEGEN_FLAGS) -c $< -o $@
 
 $(BUILD)/boot.o: kernel/boot.c ../src/runtime.h kernel/build.mk | $(BUILD)
 	$(CLANG) $(BOOT_FLAGS) -c $< -o $@
@@ -57,10 +81,38 @@ $(BUILD)/initramfs.img: scripts/pack-initramfs.py initramfs $(foreach spec,$(INI
 $(BUILD)/initramfs.o: kernel/embed-initramfs.S $(BUILD)/initramfs.img kernel/build.mk
 	$(CLANG) $(KERNEL_FLAGS) -DINITRAMFS_IMAGE='"$(BUILD)/initramfs.img"' -c $< -o $@
 
-$(BUILD)/kernel.elf: $(BUILD)/boot.o $(BUILD)/early-memory.o $(BUILD)/aml.o $(BUILD)/x86.o $(BUILD)/initramfs.o kernel/link.ld
-	$(LLD) -static -T kernel/link.ld $(filter %.o,$^) -o $@
+# The C side (procfs interface, validation) is linked either way; with
+# LIVEPATCH=0 it only reports that livepatching is absent.
+$(BUILD)/livepatch.o: kernel/livepatch.c kernel/build.mk $(BUILD)/livepatch.config | $(BUILD)
+	$(CLANG) $(BOOT_FLAGS) -DLIVEPATCH=$(if $(livepatch_on),1,0) -c $< -o $@
+
+$(BUILD)/livepatch-arena.o: kernel/livepatch.S $(BUILD)/layout.txt kernel/build.mk
+	$(CLANG) $(KERNEL_FLAGS) -DLIVEPATCH_LAYOUT_HASH='"'"$$(sha256sum $(BUILD)/layout.txt | cut -d' ' -f1)"'"' -c $< -o $@
+
+$(BUILD)/kernel.elf: $(BUILD)/boot.o $(BUILD)/early-memory.o $(BUILD)/aml.o $(BUILD)/x86.o $(BUILD)/initramfs.o $(LIVEPATCH_OBJECTS) kernel/link.ld $(BUILD)/livepatch.config
+	$(LLD) -static -T kernel/link.ld $(LD_LIVEPATCH_FLAGS) $(filter %.o,$^) -o $@
 
 .PHONY: kernel-build-force
 $(BUILD)/initramfs.inputs: kernel-build-force | $(BUILD)
 	@printf '%s\n' "$(INITRAMFS_FILES)" "$(INITRAMFS_FSTAB)" "$(INITRAMFS_FONT)" > "$@.tmp"
 	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
+
+# The livepatch bundle (LIVEPATCH.md §4), installed in the desktop image as
+# /usr/lib/livepatch: the guest `livepatch` tool, the running kernel, its AML
+# object and slot map, the flags that built them, and the kernel source.
+ifneq ($(livepatch_on),)
+$(BUILD)/livepatch.stamp: $(BUILD)/kernel.elf $(BUILD)/aml.o $(BUILD)/layout.txt $(BUILD)/vdso.asl \
+		scripts/livepatch.py scripts/livepatch-README $(wildcard kernel/*) kernel/build.mk
+	rm -rf "$(BUILD)/livepatch"
+	mkdir -p "$(BUILD)/livepatch/src" "$(BUILD)/livepatch/gen"
+	cp $(BUILD)/kernel.elf $(BUILD)/aml.o $(BUILD)/layout.txt scripts/livepatch.py "$(BUILD)/livepatch/"
+	cp scripts/livepatch-README "$(BUILD)/livepatch/README"
+	cp kernel/* "$(BUILD)/livepatch/src/"
+	cp $(BUILD)/vdso.asl "$(BUILD)/livepatch/gen/"
+	{ printf '%s\n' '# Flags that built kernel.elf; read by livepatch.py with shlex.'; \
+	  printf 'aac %s\n' "$(AAC_FLAGS)"; \
+	  printf 'runtime-cflags %s\n' "$(AML_RUNTIME_CFLAGS)"; \
+	  printf 'opt %s\n' "$(OPT_FLAGS)"; \
+	  printf 'codegen %s\n' "$(AML_CODEGEN_FLAGS)"; } > "$(BUILD)/livepatch/flags"
+	touch $@
+endif

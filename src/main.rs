@@ -11,10 +11,12 @@ use std::path::Path;
 use std::{env, fs, io, process::ExitCode};
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: amlaot [--emit-llvm [--freestanding] [--intrinsics <manifest>]] [--dsdt <dsdt.aml>] [--dynamic-ssdt <table.aml>]... <table.aml> [ssdt.aml ...]";
+    const USAGE: &str = "usage: amlaot [--emit-llvm [--freestanding [--patchable]] [--intrinsics <manifest>] [--emit-layout <file>]] [--dsdt <dsdt.aml>] [--dynamic-ssdt <table.aml>]... <table.aml> [ssdt.aml ...]";
     let mut args = env::args_os().skip(1);
     let mut emit_llvm = false;
     let mut freestanding = false;
+    let mut patchable = false;
+    let mut layout_path = None;
     let mut dsdt = None;
     let mut manifest = None;
     let mut paths = Vec::new();
@@ -23,6 +25,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match arg.to_str() {
             Some("--emit-llvm") if !emit_llvm => emit_llvm = true,
             Some("--freestanding") if !freestanding => freestanding = true,
+            Some("--patchable") if !patchable => patchable = true,
+            Some("--emit-layout") if layout_path.is_none() => {
+                layout_path = Some(args.next().ok_or(USAGE)?)
+            }
             Some("--dsdt") if dsdt.is_none() => dsdt = Some(args.next().ok_or(USAGE)?),
             Some("--intrinsics") if manifest.is_none() => {
                 manifest = Some(args.next().ok_or(USAGE)?)
@@ -32,7 +38,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => paths.push(arg),
         }
     }
-    if paths.is_empty() || ((freestanding || manifest.is_some()) && !emit_llvm) {
+    if paths.is_empty()
+        || ((freestanding || manifest.is_some() || layout_path.is_some()) && !emit_llvm)
+        || (patchable && !freestanding)
+    {
         return Err(USAGE.into());
     }
     let intrinsics = match manifest {
@@ -65,14 +74,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::stdout().lock();
     if emit_llvm {
         let context = ir::Context::new();
-        let module = llvm::emit(
+        let (module, layout) = llvm::emit_with_layout(
             &context,
             &tables,
             tables[0].integer_width(),
             static_count,
             freestanding,
+            patchable,
             intrinsics,
         )?;
+        if let Some(path) = layout_path {
+            let path = Path::new(&path);
+            fs::write(path, layout).map_err(|err| format!("{}: {err}", path.display()))?;
+        }
         out.write_all(link::link(&context, module, freestanding)?.as_bytes())?;
     } else {
         for table in &tables {

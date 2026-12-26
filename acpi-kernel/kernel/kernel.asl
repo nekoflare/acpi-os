@@ -56,11 +56,36 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     External (XBRK, MethodObj)
     External (XMEM, MethodObj)
     External (XMAP, MethodObj)
+    External (XPBM, MethodObj)
+    External (XPBX, MethodObj)
+    External (XHPG, MethodObj)
+    External (XPAL, MethodObj)
+    External (XPFR, MethodObj)
+    External (XPUS, MethodObj)
+    External (XZFL, MethodObj)
+    External (XZPG, MethodObj)
+    External (XUEN, MethodObj)
+    External (XULV, MethodObj)
+    External (XSBL, MethodObj)
+    External (XSBU, MethodObj)
+    External (XSBN, MethodObj)
+    External (XFFC, MethodObj)
+    External (XWKA, MethodObj)
+    External (XWKB, MethodObj)
+    External (XWKT, MethodObj)
+    External (XWKP, MethodObj)
+    External (XWKQ, MethodObj)
+    External (XWKD, MethodObj)
     External (XCR3, MethodObj)
     External (XCLR, MethodObj)
     External (XINV, MethodObj)
     External (XFLS, MethodObj)
     External (XTLB, MethodObj)
+    External (XLPE, MethodObj)
+    External (XLPA, MethodObj)
+    External (XLPK, MethodObj)
+    External (XLPS, MethodObj)
+    External (XLPW, MethodObj)
 
     OperationRegion (COM1, SystemIO, 0x3F8, 8)
     Field (COM1, ByteAcc, NoLock, Preserve)
@@ -1583,54 +1608,26 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     }
 
     Name (PGSZ, 0x1000)
-    Name (MIDX, Zero)
-    Name (PNXT, Zero)
-    Name (PEND, Zero)
-    Name (PFRE, Zero)
     Name (PTOT, Zero)
-    Name (PUSE, Zero)
 
     Method (XPLK, 2, NotSerialized) { Return (XVWD (HHDO + Arg0, Arg1)) }
 
-    // Allocate a physical page. Zero indicates exhaustion.
-    Method (PALC, 0, NotSerialized)
+    // Allocate a physical page. Zero indicates exhaustion. The page allocator
+    // is native (boot.c, under its own lock), so callers need not hold the
+    // scheduler lock.
+    Method (PALC, 0, NotSerialized) { Return (XPAL ()) }
+
+    // Free pages: those the ASL never took, less what the kernel heap took.
+    Method (PAVL, 0, NotSerialized)
     {
-        If (PFRE)
-        {
-            Local0 = PFRE
-            PFRE = XPLK (Local0, Ones)
-            XPLK (Local0, Zero)
-        }
-        Else
-        {
-            While (PNXT == PEND)
-            {
-                Local1 = XMAP (MIDX, Zero)
-                If (Local1 == Ones)
-                {
-                    Return (Zero)
-                }
-                If (Local1)
-                {
-                    PNXT = Local1
-                    PEND = XMAP (MIDX, One)
-                }
-                Increment (MIDX)
-            }
-            Local0 = PNXT
-            PNXT += PGSZ
-        }
-        Increment (PUSE)
-        Return (Local0)
+        Local0 = PTOT - XPUS ()
+        Local1 = XHPG ()
+        If (Local1 >= Local0) { Return (Zero) }
+        Return (Local0 - Local1)
     }
 
     // The caller must own the page and return it exactly once.
-    Method (PDEL, 1, NotSerialized)
-    {
-        XPLK (Arg0, PFRE)
-        PFRE = Arg0
-        Decrement (PUSE)
-    }
+    Method (PDEL, 1, NotSerialized) { XPFR (Arg0) }
 
     Name (PMSK, 0x000FFFFFFFFFF000)
     Name (PRES, One)
@@ -1670,10 +1667,9 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             Return (VPTE (HHDO + (Local1 & PMSK), Arg1 - 9, Arg2, Arg3))
         }
 
-        Local2 = PALC ()
+        Local2 = XZPG ()
         If (!Local2) { Return (Zero) }
         Local3 = HHDO + Local2
-        XCLR (Local3)
         // Publish the new subtree only after the leaf has been installed.
         If (!VPTE (Local3, Arg1 - 9, Arg2, Arg3))
         {
@@ -1907,19 +1903,14 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     {
         Local0 = PALC ()
         If (!Local0) { Return (Zero) }
-        Local1 = MIDX
-        Local2 = PNXT
-        Local3 = PFRE
-        MIDX = Ones
-        PNXT = PEND
-        PFRE = Zero
+        // Blocking also hides the free list, so the page freed here is the
+        // only one left.
+        Local1 = XPBX (One)
         PDEL (Local0)
 
         Local4 = VALL (2 * PGSZ, WRIT)
         Local5 = PALC ()
-        MIDX = Local1
-        PNXT = Local2
-        PFRE = Local3
+        XPBX (Local1)
         If (Local5) { PDEL (Local5) }
         Return (!Local4 && Local5 == Local0)
     }
@@ -2086,6 +2077,16 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Name (PRWT, 40) // Blocked in wait4
     Name (PRIT, 48) // ITIMER_REAL deadline in ns, zero when disarmed
     Name (PRIR, 56) // ITIMER_REAL interval in ns
+    // Job control, past the end of the argv area (see PRXV in procfs.asl).
+    Name (PRPG, 4048) // Process group ID
+    Name (PRSI, 4056) // Session ID
+    // Job state: JCSB while stopped, with the stop signal in bits 8-15;
+    // JCRS and JCRC hold a stop or continue that wait has not yet reported.
+    Name (PRJS, 4064)
+    Name (JCSB, One)
+    Name (JCRS, 0x10000)
+    Name (JCRC, 0x20000)
+    Name (JCSM, 0x3C0000) // Pending SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU
     Name (ITNX, Ones) // Earliest deadline to check on the BSP
     Name (ITBF, Buffer (32) {}) // Linux x86-64 struct itimerval
     Name (UPNM, Zero) // Boot module basename
@@ -2100,6 +2101,8 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // otherwise SGDL restores it before the task returns to user mode.
     Name (TSSM, 856)
     Name (TSSF, 864)
+    Name (TSST, 872) // Parked because its process is stopped; JCCN requeues it.
+    Name (TSRM, 880) // On SLHD: the relative sleep's rem address for SGWK, or zero
     Name (TSFX, 0x1000) // Page-aligned XSAVE or FXSAVE area
     Name (TSPR, 48) // Process record in the direct map, zero for native tasks
     Name (TSMB, 56) // Registered for MEMBARRIER_CMD_PRIVATE_EXPEDITED
@@ -2227,7 +2230,16 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
 
     // The stack has a fixed reservation and sparse backing in the task's root.
     // Return the new page's direct-map address.
+    // USPG under the mm lock (see MMLK).
     Method (USPG, 2, NotSerialized)
+    {
+        Local7 = XSBN (MMLK)
+        Local6 = QSPG (Arg0, Arg1)
+        If (Local7) { XSBU (MMLK) }
+        Return (Local6)
+    }
+
+    Method (QSPG, 2, NotSerialized)
     {
         If (Arg1 < USTP - USSZ || Arg1 >= USTP) { Return (Zero) }
         Local0 = XVWD (Arg0 + TSCR, Ones)
@@ -2267,8 +2279,12 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
 
     // A range record occupies one physical page: next link (+0), start (+8),
     // end (+16), leaf flags (+24), memfd open description (+32) and its file
-    // offset (+40), a lazy marker (+48) and the leaf protection for pages that
-    // a lazy range backs on first touch (+56). URSZ bytes are in use.
+    // offset (+40), a lazy marker (+48: 1 anonymous, 2 private file) and the
+    // leaf protection for pages that a lazy range backs on first touch
+    // (+56). URSZ bytes are in use, plus for a lazy file range its node,
+    // with a reference (+160), and the file offset of its start (+168),
+    // which follow the skip list links; USPL, UCUT and QCLN carry them over
+    // and MFUM drops the reference.
     // The records form a skip list sorted by start: +0 is the level 0 link,
     // +64 the record's height and +64 + 8 * L the link at level L >= 1. The
     // first record is a sentinel with an empty range at zero and every
@@ -2455,6 +2471,12 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Local1 += HHDO
         XMOV (Local1, Local0, URSZ)
         XSTQ (Local1 + 8, Arg1)
+        If (XVWD (Local0 + 48, Ones) == 2)
+        {
+            XSTQ (Local1 + 160, XVWD (Local0 + 160, Ones))
+            XSTQ (Local1 + 168, XVWD (Local0 + 168, Ones) + Arg1 - Local3)
+            VREF (XVWD (Local0 + 160, Ones))
+        }
         Local2 = XVWD (Local0 + 32, Ones)
         If (Local2)
         {
@@ -2495,7 +2517,175 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // page's direct-map address, or zero when the access must fault. Only
     // non-present faults arrive here, so a present page means another thread
     // backed it first and the access should simply be retried.
+    // The mm lock (subsystem lock ID 0) guards user page tables and range
+    // records against the unlocked fault path (UFFT). Every method that
+    // changes them for an address space other threads may be running in
+    // takes it through a wrapper: UFLT, USPG, SYMM, UPRT, SYMU, SYMA, SYMR,
+    // UCLN and MFMP (their callers UMMP, UCUT, UDEL, ULZM, USIN, USRM, USPL,
+    // UCLR and UTRC run inside one of them). Not wrapped, because no other
+    // thread can run in that address space: exec loading into a fresh root
+    // (ELLD, UMAP from ELSG, VDMP), teardown of a group's last member (SDEL)
+    // and vfork's hand-back (UMOV). Readers under the scheduler lock need
+    // nothing: UFFT only adds entries. XSBN nests, so UFLT reached from a
+    // wrapped syscall through UPHY does not take it twice. Never hold it
+    // across XSUL. Lock order: scheduler, then mm.
+    Name (MMLK, Zero)
+
+    // Back a page of a lazy anonymous range without the scheduler lock.
+    // SSTP calls this after a user page fault, inside XUEN/XULV and holding
+    // the mm lock. It writes no shared name: the record lookup repeats USPR
+    // read-only (USPR stores into USKU), and pages come from XZPG. One when
+    // the access can be retried; Zero sends the fault to UFLT under the
+    // scheduler lock (stack pages, no lazy range, PROT_NONE, exhaustion).
+    Method (UFFT, 2, NotSerialized)
+    {
+        If (Arg1 >= USTP - USSZ) { Return (Zero) } // stack reservation (USPG)
+        If (UPTE (Arg0, Arg1)) { Return (One) } // another thread backed it
+        Local0 = XVWD (TGRL (Arg0) + TSUL, Ones)
+        If (!Local0) { Return (Zero) }
+        Local0 += HHDO
+        // The last record starting at or below Arg1 (as UREC).
+        Local1 = USKL
+        While (Local1)
+        {
+            Decrement (Local1)
+            Local5 = Zero
+            If (Local1) { Local5 = 64 + Local1 * 8 }
+            While (One)
+            {
+                Local2 = XVWD (Local0 + Local5, Ones)
+                If (!Local2) { Break }
+                If (XVWD (HHDO + Local2 + 8, Ones) > Arg1) { Break }
+                Local0 = HHDO + Local2
+            }
+        }
+        If (XVWD (Local0 + 16, Ones) <= Arg1) { Return (Zero) }
+        If (XVWD (Local0 + 48, Ones) != One) { Return (Zero) } // file ranges read the disk
+        Local1 = XVWD (Local0 + 56, Ones)
+        If (!(Local1 & USER)) { Return (Zero) } // PROT_NONE
+        Arg1 &= ~(PGSZ - One)
+        Local2 = XZPG ()
+        If (!Local2) { Return (Zero) }
+        If (!VPTE (HHDO + XVWD (Arg0 + TSCR, Ones), 39, Arg1,
+            Local2 | Local1 | PRES | VOWN | UANO))
+        {
+            PDEL (Local2)
+            Return (Zero)
+        }
+        UFAR (Arg0, Arg1, Local0, Local1 | PRES | VOWN | UANO)
+        Return (One)
+    }
+
+    // Direct-map address of the 8 bytes at user address Arg1 of task Arg0,
+    // when they lie in one present leaf that allows user access Arg2 (Zero
+    // to read, WRIT to write); otherwise zero. For code without the
+    // scheduler lock, which must hold the mm lock while it uses the result
+    // (a sibling's munmap could free the frame). Never faults pages in, and
+    // writes no shared name (UPHY can reach UFLT and USPR).
+    Method (UQAD, 3, NotSerialized)
+    {
+        If (Arg1 >= USTP - 8 || (Arg1 & (PGSZ - One)) > PGSZ - 8) { Return (Zero) }
+        Local0 = UPTE (Arg0, Arg1)
+        If (!Local0) { Return (Zero) }
+        Local0 = XVWD (Local0, Ones)
+        Local1 = USER | Arg2
+        If ((Local0 & Local1) != Local1) { Return (Zero) }
+        Return (HHDO + (Local0 & PMSK) + (Arg1 & (PGSZ - One)))
+    }
+
+    // rt_sigprocmask for SYUL, with the same arguments as SGMS. Returns One
+    // when done; Zero leaves everything unchanged for the locked SGMS (any
+    // error, an absent page, or a pending signal the new mask unblocks,
+    // which must be delivered before the call returns).
+    Method (SYUM, 5, NotSerialized)
+    {
+        If (Arg4 != 8 || (Arg2 && Arg1 > 2)) { Return (Zero) }
+        Local1 = XVWD (Arg0 + TSMA, Ones)
+        Local2 = Local1
+        XSBL (MMLK)
+        If (Arg2)
+        {
+            Local0 = UQAD (Arg0, Arg2, Zero)
+            If (!Local0)
+            {
+                XSBU (MMLK)
+                Return (Zero)
+            }
+            Local2 = XVWD (Local0, Ones)
+            If (!Arg1) { Local2 |= Local1 }
+            ElseIf (Arg1 == One) { Local2 = Local1 & ~Local2 }
+            Local2 &= ~SGUM
+            If (XVWD (Arg0 + TSPE, Ones) & ~Local2)
+            {
+                XSBU (MMLK)
+                Return (Zero)
+            }
+        }
+        If (Arg3)
+        {
+            Local0 = UQAD (Arg0, Arg3, WRIT)
+            If (!Local0)
+            {
+                XSBU (MMLK)
+                Return (Zero)
+            }
+            XSTQ (Local0, Local1)
+        }
+        XSBU (MMLK)
+        If (Arg2) { XSTQ (Arg0 + TSMA, Local2) }
+        Return (One)
+    }
+
+    // Syscalls that SSTP completes without the scheduler lock (SMP_SCALING.md
+    // step 7), inside XUEN/XULV. They touch only the calling task: getpid,
+    // gettid, the uid and gid getters, sched_yield while nothing else is
+    // runnable, and rt_sigprocmask. Returns One with RAX set, or Zero to run
+    // the syscall under the lock (every error goes there too, so NSYC still
+    // logs it; nothing is changed before Zero). Not here: getppid (the
+    // parent's record can be reaped), clock_gettime (MNOW updates TMNS;
+    // realtime and monotonic are in the vDSO anyway), and anything using a
+    // shared staging buffer (SGBF, TMVL, GCBF).
+    Method (SYUL, 1, NotSerialized)
+    {
+        Return (Zero) // BISECT
+        Local0 = XVWD (Arg0 + TSFR, Ones)
+        Local1 = XVWD (Local0 + 14 * 8, Ones) // RAX
+        Local2 = XVWD (Local0 + 8 * 8, Ones)  // RDI
+        If (Local1 == 39 || Local1 == 186) // getpid, gettid
+        {
+            Local3 = XVWD (XVWD (Arg0 + TSPR, Ones) + PRID, Ones)
+            If (Local1 == 186 && XVWD (Arg0 + TSTD, Ones)) { Local3 = XVWD (Arg0 + TSTD, Ones) }
+        }
+        ElseIf (Local1 == 102 || Local1 == 104 || Local1 == 107 || Local1 == 108)
+        {
+            Local3 = UEID (Arg0)
+        }
+        ElseIf (Local1 == 24) // sched_yield: nothing else to run, so keep running
+        {
+            If (SQHD) { Return (Zero) }
+            Local3 = Zero
+        }
+        ElseIf (Local1 == 14) // rt_sigprocmask
+        {
+            If (!SYUM (Arg0, Local2 & 0xFFFFFFFF, XVWD (Local0 + 9 * 8, Ones),
+                XVWD (Local0 + 12 * 8, Ones), XVWD (Local0 + 5 * 8, Ones))) { Return (Zero) }
+            Local3 = Zero
+        }
+        Else { Return (Zero) }
+        XSTQ (Local0 + 14 * 8, Local3)
+        Return (One)
+    }
+
+    // UFLT under the mm lock (see MMLK).
     Method (UFLT, 2, NotSerialized)
+    {
+        Local7 = XSBN (MMLK)
+        Local6 = QFLT (Arg0, Arg1)
+        If (Local7) { XSBU (MMLK) }
+        Return (Local6)
+    }
+
+    Method (QFLT, 2, NotSerialized)
     {
         Local0 = UPTE (Arg0, Arg1)
         If (Local0) { Return (HHDO + (XVWD (Local0, Ones) & PMSK)) }
@@ -2506,10 +2696,10 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (!XVWD (Local0 + 48, Ones)) { Return (Zero) }
         Local1 = XVWD (Local0 + 56, Ones)
         If (!(Local1 & USER)) { Return (Zero) } // PROT_NONE
+        If (XVWD (Local0 + 48, Ones) == 2) { Return (QFLF (Arg0, Arg1, Local0, Local1)) }
         Arg1 &= ~(PGSZ - One)
-        Local2 = PALC ()
+        Local2 = XZPG ()
         If (!Local2) { Return (Zero) }
-        XCLR (HHDO + Local2)
         If (!VPTE (HHDO + XVWD (Arg0 + TSCR, Ones), 39, Arg1,
             Local2 | Local1 | PRES | VOWN | UANO))
         {
@@ -2525,11 +2715,121 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // anonymous memory with multi-size THP. A first touch then takes one
     // fault per block instead of one per page. Only empty leaves are filled;
     // the tables exist because the faulting page was just mapped.
+    // Lazy private file ranges (ULZF): a fault copies the pages of an
+    // aligned UFFW window around the faulting page from the page cache, so
+    // mmap never reads the file. The window is made resident first (VENS).
+    // In a fault from user mode (UFCX, set by SSTP) the reads are queued
+    // and UFPK asks SSTP to park the task until they complete; the access
+    // then simply faults again. Inside a syscall (UPHY) the syscall's own
+    // mode applies: a restartable one restarts after the read, any other
+    // reads synchronously. Bytes past the end of the file read as zero.
+    Name (UFFW, 0x10000)
+    Name (UFCX, Zero)
+    Name (UFPK, Zero)
+    Name (UFFV, Zero) // The faulting page's frame, while QFLF fills the window
+
+    // Link a lazy private mapping of node Arg4 from file offset Arg5, with
+    // leaf protection Arg3. Returns the start or a negative errno.
+    Method (ULZF, 6, NotSerialized)
+    {
+        Local0 = ULZM (Arg0, Arg1, Arg2, Arg3)
+        If (Local0 != Arg1) { Return (Local0) }
+        Local1 = UREC (Arg0, Arg1)
+        XSTQ (Local1 + 48, 2)
+        XSTQ (Local1 + 160, Arg4)
+        XSTQ (Local1 + 168, Arg5)
+        VREF (Arg4)
+        SPNM ("ULZF TEMP pid=0x", XVWD (XVWD (Arg0 + TSPR, Ones) + PRID, Ones))
+        SPNM (" start=0x", Arg1)
+        SPNM (" len=0x", Arg2)
+        SPNM (" off=0x", Arg5)
+        SPNM (" prot=0x", Arg3)
+        SPNM (" size=0x", XVWD (Arg4 + VNSZ, Ones))
+        SPUT (0x0D)
+        SPUT (0x0A)
+        Return (Arg1)
+    }
+
+    // QFLT for lazy file range Arg2 (protection Arg3) at user address Arg1.
+    Method (QFLF, 4, NotSerialized)
+    {
+        Arg1 &= ~(PGSZ - One)
+        Local0 = XVWD (Arg2 + 160, Ones) // Node
+        Local1 = Arg1 & ~(UFFW - One)    // Window start
+        If (Local1 < XVWD (Arg2 + 8, Ones)) { Local1 = XVWD (Arg2 + 8, Ones) }
+        Local2 = (Arg1 & ~(UFFW - One)) + UFFW // Window end
+        If (Local2 > XVWD (Arg2 + 16, Ones)) { Local2 = XVWD (Arg2 + 16, Ones) }
+        Local3 = XVWD (Arg2 + 168, Ones) - XVWD (Arg2 + 8, Ones) // File offset minus address
+        Local4 = XVWD (Local0 + VNSZ, Ones)
+        // Make the window's bytes inside the file resident.
+        Local5 = Local1 + Local3
+        Local6 = Local2 + Local3
+        If (Local6 > Local4) { Local6 = Local4 }
+        If (Local5 < Local6)
+        {
+            Local7 = DKAS
+            If (UFCX)
+            {
+                DKAS = One
+                DKPD = Zero
+            }
+            Local5 = VENS (Local0, Local5, Local6 - Local5, Zero)
+            If (UFCX)
+            {
+                DKAS = Local7
+                If (DKPD)
+                {
+                    DKPD = Zero
+                    UFPK = One
+                    Return (Zero)
+                }
+            }
+            If (Local5) { Return (Zero) }
+        }
+        // Copy every absent page of the window; the faulting page must work.
+        UFFV = Zero
+        Local5 = Local1
+        While (Local5 < Local2)
+        {
+            If (!UPTE (Arg0, Local5))
+            {
+                Local6 = XZPG ()
+                If (!Local6) { Break }
+                Local7 = Local5 + Local3 // File offset of this page
+                If (Local7 < Local4)
+                {
+                    Local1 = VCPA (Local0, Local7 / PGSZ)
+                    If (!Local1)
+                    {
+                        PDEL (Local6)
+                        Break
+                    }
+                    Local7 = Local4 - Local7
+                    If (Local7 > PGSZ) { Local7 = PGSZ }
+                    XMOV (HHDO + Local6, Local1, Local7)
+                }
+                If (!VPTE (HHDO + XVWD (Arg0 + TSCR, Ones), 39, Local5,
+                    Local6 | Arg3 | PRES | VOWN | UANO))
+                {
+                    PDEL (Local6)
+                    Break
+                }
+                If (Local5 == Arg1) { UFFV = Local6 }
+            }
+            Local5 += PGSZ
+        }
+        If (!UFFV) { Return (Zero) }
+        Return (HHDO + UFFV)
+    }
+
     Name (UFAS, 0x10000)
     Method (UFAR, 4, NotSerialized)
     {
-        Local0 = ULTB (Arg0, Arg1)
+        // The faulting page's leaf locates its table. Not ULTB: UFFT runs
+        // this unlocked, and ULTB writes the shared name ULSK.
+        Local0 = UPTE (Arg0, Arg1)
         If (!Local0) { Return (Zero) }
+        Local0 &= ~(PGSZ - One)
         Local1 = Arg1 & ~(UFAS - One)
         Local2 = Local1 + UFAS
         Local3 = XVWD (Arg2 + 8, Ones)
@@ -2541,9 +2841,8 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             Local5 = Local0 + (((Local1 >> 12) & 0x1FF) * 8)
             If (!XVWD (Local5, Ones))
             {
-                Local6 = PALC ()
+                Local6 = XZPG ()
                 If (!Local6) { Return (Zero) }
-                XCLR (HHDO + Local6)
                 XSTQ (Local5, Local6 | Arg3)
             }
             Local1 += PGSZ
@@ -3138,7 +3437,8 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             Local2 = XVWD (Local0, Ones)
             If (Local2)
             {
-                If (XVWD (Local2 + VNPR, Ones) == 13 && XVWD (Local0 + 48, Ones))
+                // Generated text in a buffer of its own: maps and livepatch files.
+                If ((XVWD (Local2 + VNPR, Ones) == 13 || LPKD (Local2)) && XVWD (Local0 + 48, Ones))
                 {
                     VUNM (XVWD (Local0 + 32, Ones), XVWD (Local0 + 48, Ones))
                 }
@@ -3407,6 +3707,11 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             Return (Local4)
         }
         Local0 = Local4
+        If (LPKD (Local0) && UEID (Arg0))
+        {
+            PDEL (Local3)
+            Return (Zero - 13) // EACCES: root only
+        }
         Local3 += HHDO
         // Recycled pages keep stale fields such as SKPI, which made fstat
         // report a reused directory description as a pipe.
@@ -3424,6 +3729,10 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             If (XVWD (Local0 + VNPR, Ones) == 13)
             {
                 XSTQ (Local3 + 24, PCMP (Local3, XVWD (Local0 + VNPD, Ones)))
+            }
+            ElseIf (LPKD (Local0))
+            {
+                XSTQ (Local3 + 24, LPGN (Local3, LPKD (Local0)))
             }
             Else
             {
@@ -3472,6 +3781,8 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (Local1 == 10) { Return (Zero - 40) } // ELOOP: unfollowed symlink
         If (Local1 != 4 && (Arg4 & 0x10000)) { Return (Zero - 20) }
         If (Local1 == 4 && (Arg4 & 0x243)) { Return (Zero - 21) }
+        // /proc/livepatch takes writes; O_TRUNC from shell redirection is a no-op.
+        If (LPKD (Local0) == 20) { Return (Local0) }
         If (((Arg4 & 3) && Local1 != 12 && !EXWR (Local0)) ||
             ((Arg4 & 0x600) && !EXWR (Local0))) { Return (Zero - 30) }
         If (Arg4 & 0x200)
@@ -3763,6 +4074,8 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 }
                 If (Local0 == KSND || Local0 == MSND) { Local1 = 0x2124 } // keyboard, 0444
                 If (Local0 == PCSL) { Local1 = 0xA1FF }
+                If (LPKD (Local0) == 19) { Local1 = 0x8100 } // /proc/kallsyms, 0400
+                If (LPKD (Local0) == 20) { Local1 = 0x8180 } // /proc/livepatch, 0600
                 If (SKLK (Local0)) { Local1 = 0xC1FF } // socket, 0777
             }
         }
@@ -3869,6 +4182,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 Return (VOWR (Arg0, Local0, Arg2, Arg3))
             }
             If (EXWR (Local1)) { Return (EXWC (Arg0, Local0, Arg2, Arg3)) }
+            If (LPKD (Local1) == 20) { Return (LPWR (Arg0, Arg2, Arg3)) }
             If (!FBAD || FBPP != 4) { Return (Zero - 19) } // ENODEV
             If (XVWD (Local1 + VNTY, Ones) != 12) { Return (Zero - 9) }
             If (!FBOW) { FBOW = Local0 } // The writer owns the screen; see FPUT
@@ -4201,6 +4515,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
 
     Method (MFUM, 1, NotSerialized)
     {
+        If (XVWD (Arg0 + 48, Ones) == 2) { VREL (XVWD (Arg0 + 160, Ones)) }
         Local0 = XVWD (Arg0 + 32, Ones)
         If (Local0)
         {
@@ -4209,7 +4524,16 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         }
     }
 
+    // MFMP under the mm lock (see MMLK).
     Method (MFMP, 6, NotSerialized)
+    {
+        Local7 = XSBN (MMLK)
+        Local6 = QFMP (Arg0, Arg1, Arg2, Arg3, Arg4, Arg5)
+        If (Local7) { XSBU (MMLK) }
+        Return (Local6)
+    }
+
+    Method (QFMP, 6, NotSerialized)
     {
         Local0 = PALC ()
         If (!Local0) { Return (Zero) }
@@ -4246,7 +4570,17 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     }
 
     Name (SYMF, Zero) // The mmap is a read-only MAP_SHARED file mapping, copied privately
+    Name (SYMV, 64) // mmap EINVAL calls still to log with all arguments
+    // SYMM under the mm lock (see MMLK).
     Method (SYMM, 2, NotSerialized)
+    {
+        Local7 = XSBN (MMLK)
+        Local6 = QYMM (Arg0, Arg1)
+        If (Local7) { XSBU (MMLK) }
+        Return (Local6)
+    }
+
+    Method (QYMM, 2, NotSerialized)
     {
         Local0 = XVWD (Arg1 + 12 * 8, Ones) & 0xFFFFFFFF
         If (Local0 > 7) { Return (Zero - 22) } // EINVAL
@@ -4324,12 +4658,19 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             If (Local2 < UMMA || Local2 > Local1 - Local0 ||
                 !UGAP (Arg0, Local2, Local2 + Local0))
             {
+                Local7 = XTSC () // TEMP
                 Local2 = UFND (Arg0, Local0)
+                KPA1 += XTSC () - Local7 // TEMP
                 If (!Local2) { Return (Zero - 12) }
             }
         }
-        Return (UMMP (Arg0, Arg1, Local2, Local0))
+        Local7 = XTSC () // TEMP
+        Local6 = UMMP (Arg0, Arg1, Local2, Local0)
+        KPA2 += XTSC () - Local7 // TEMP
+        Return (Local6)
     }
+    Name (KPA1, Zero) // TEMP
+    Name (KPA2, Zero) // TEMP
 
     // One when no user range intersects [Arg1, Arg2).
     // Ranges do not overlap, so the last one starting below Arg2 ends last.
@@ -4425,17 +4766,16 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 Local6 = XVWD (Local4 + VNSZ, Ones)
                 Local3 = XVWD (Local4 + VNDA, Ones)
             }
+            // Disk-backed files are read page by page on first touch (QFLF).
+            If (Zero && XVWD (Local4 + VNIN, Ones))
+            {
+                Return (ULZF (Arg0, Arg2, Arg3, UPFL (XVWD (Arg1 + 12 * 8, Ones) & 7),
+                    Local4, Local5))
+            }
             If (Local5 >= Local6) { Local6 = Zero }
             Else { Local6 -= Local5 }
             If (Local6 > Arg3) { Local6 = Arg3 }
             If (Local6) { Local3 += Local5 }
-            If (Local6 && XVWD (Local4 + VNIN, Ones))
-            {
-                // UMAP copies the file bytes, so they need only be
-                // resident for this call.
-                If (VENS (Local4, Local5, Local6, Zero)) { Return (Zero - 12) }
-                Local3 = XVWD (Local4 + VNDA, Ones) + Local5
-            }
         }
         Else { Local3 = Zero Local6 = Zero }
         Local4 = UANO
@@ -4454,7 +4794,16 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // Only anonymous pages can change permissions. Verify the entire span first.
     // Arg3 holds PROT_READ (1), PROT_WRITE (2) and PROT_EXEC (4). x86 cannot
     // express write-only or execute-only pages, so any access implies read.
+    // UPRT under the mm lock (see MMLK).
     Method (UPRT, 4, NotSerialized)
+    {
+        Local7 = XSBN (MMLK)
+        Local6 = QPRT (Arg0, Arg1, Arg2, Arg3)
+        If (Local7) { XSBU (MMLK) }
+        Return (Local6)
+    }
+
+    Method (QPRT, 4, NotSerialized)
     {
         If ((Arg1 & (PGSZ - One)) || Arg1 < PGSZ || Arg1 >= USTP ||
             Arg2 > USTP - Arg1 || Arg3 > 7)
@@ -4657,6 +5006,10 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                     {
                         XSTQ (Local0 + 40, XVWD (Local0 + 40, Ones) + Local5 - Local2)
                     }
+                    If (XVWD (Local0 + 48, Ones) == 2)
+                    {
+                        XSTQ (Local0 + 168, XVWD (Local0 + 168, Ones) + Local5 - Local2)
+                    }
                 }
                 Else { XSTQ (Local0 + 16, Local4) }
             }
@@ -4669,7 +5022,16 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
 
     // MADV_DONTNEED (4) and MADV_FREE (8) release the touched pages of lazy
     // ranges, which read back as zero. Other advice is accepted and ignored.
+    // SYMA under the mm lock (see MMLK).
     Method (SYMA, 4, NotSerialized)
+    {
+        Local7 = XSBN (MMLK)
+        Local6 = QYMA (Arg0, Arg1, Arg2, Arg3)
+        If (Local7) { XSBU (MMLK) }
+        Return (Local6)
+    }
+
+    Method (QYMA, 4, NotSerialized)
     {
         If ((Arg1 & (PGSZ - One)) || Arg1 >= USTP || Arg2 > USTP - Arg1) { Return (Zero - 22) }
         If (Arg3 != 4 && Arg3 != 8) { Return (Zero) }
@@ -4696,7 +5058,16 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // mremap for lazy anonymous ranges: shrink, grow in place, or move the
     // present pages to a new range (MREMAP_MAYMOVE, optionally MREMAP_FIXED).
     // Other mappings report ENOMEM so callers fall back to copying.
+    // SYMR under the mm lock (see MMLK).
     Method (SYMR, 2, NotSerialized)
+    {
+        Local7 = XSBN (MMLK)
+        Local6 = QYMR (Arg0, Arg1)
+        If (Local7) { XSBU (MMLK) }
+        Return (Local6)
+    }
+
+    Method (QYMR, 2, NotSerialized)
     {
         Local0 = XVWD (Arg1 + 8 * 8, Ones)  // Old address
         Local1 = (XVWD (Arg1 + 9 * 8, Ones) + PGSZ - One) & ~(PGSZ - One) // Old size
@@ -4713,7 +5084,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         }
         Local5 = UREC (Arg0, Local0)
         If (!Local5) { Return (Zero - 14) } // EFAULT
-        If (!XVWD (Local5 + 48, Ones) || XVWD (Local5 + 16, Ones) < Local0 + Local1)
+        If (XVWD (Local5 + 48, Ones) != One || XVWD (Local5 + 16, Ones) < Local0 + Local1)
         {
             Return (Zero - 12)
         }
@@ -4769,7 +5140,16 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     }
 
     // Unmapping addresses that hold no mapping succeeds, as on Linux.
+    // SYMU under the mm lock (see MMLK).
     Method (SYMU, 3, NotSerialized)
+    {
+        Local7 = XSBN (MMLK)
+        Local6 = QYMU (Arg0, Arg1, Arg2)
+        If (Local7) { XSBU (MMLK) }
+        Return (Local6)
+    }
+
+    Method (QYMU, 3, NotSerialized)
     {
         If ((Arg1 & (PGSZ - One)) || Arg1 < PGSZ || Arg1 >= USTP ||
             !Arg2 || Arg2 > USTP - Arg1) { Return (Zero - 22) }
@@ -5028,6 +5408,30 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (Local0)
         {
             If (XVWD (Local0, Ones) == XADR (INND)) { Return (INIC (Arg0, Local0, Arg2, Arg3)) }
+        }
+        // Requests Linux handles for every descriptor type (do_vfs_ioctl).
+        // Rust's Command::output() sets FIONBIO on its stdout/stderr pipes
+        // and panics if it fails.
+        If (Arg2 == 0x5450 || Arg2 == 0x5451) // FIONCLEX, FIOCLEX
+        {
+            If (Local0) { FDSC (Arg0, Arg1, Arg2 == 0x5451) }
+            Return (Zero)
+        }
+        If (Arg2 == 0x5421) // FIONBIO
+        {
+            If (!UCPY (Arg0, XADR (INAL), Arg3, 4)) { Return (Zero - 14) }
+            If (!Local0) { Return (Zero) } // the implicit console ignores it
+            Local1 = SYFC (Arg0, Arg1, 3, Zero) // F_GETFL
+            If (Local1 >= 0x8000000000000000) { Return (Local1) }
+            Local1 &= ~0x800
+            If (ELWD (XADR (INAL), Zero, 4)) { Local1 |= 0x800 }
+            Local1 = SYFC (Arg0, Arg1, 4, Local1) // F_SETFL
+            // Regular files keep only O_APPEND in F_SETFL; that is not an error.
+            If (Local1 == Zero - 22) { Return (Zero) }
+            Return (Local1)
+        }
+        If (Local0)
+        {
             If (XVWD (Local0, Ones) == XADR (SKND))
             {
                 // Interface ioctls work on any socket, as on Linux.
@@ -5117,10 +5521,15 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         XSTQ (Local0 + PRID, Arg1)
         XSTQ (Local0 + PRPA, Arg2)
         XSTQ (Local0 + PRBT, MNOW () / 10000000)
+        // The boot process leads its own session and group; children inherit.
+        XSTQ (Local0 + PRPG, Arg1)
+        XSTQ (Local0 + PRSI, Arg1)
         If (Arg2)
         {
             XMOV (Local0 + PRNL, Arg2 + PRNL, PRCM - PRNL + XVWD (Arg2 + PRCL, Ones))
             XSTQ (Local0 + PRXV, XVWD (Arg2 + PRXV, Ones))
+            XSTQ (Local0 + PRPG, XVWD (Arg2 + PRPG, Ones))
+            XSTQ (Local0 + PRSI, XVWD (Arg2 + PRSI, Ones))
         }
         If (!PCPD (Local0))
         {
@@ -5149,7 +5558,16 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     }
 
     // Clone private mappings eagerly, preserving range boundaries and permissions.
+    // UCLN under the mm lock (see MMLK).
     Method (UCLN, 2, NotSerialized)
+    {
+        Local7 = XSBN (MMLK)
+        Local6 = QCLN (Arg0, Arg1)
+        If (Local7) { XSBU (MMLK) }
+        Return (Local6)
+    }
+
+    Method (QCLN, 2, NotSerialized)
     {
         Local0 = PALC ()
         If (!Local0) { Return (Zero) }
@@ -5189,6 +5607,12 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             {
                 PDEL (Local5)
                 Return (Zero)
+            }
+            If (XVWD (Local1 + 48, Ones) == 2)
+            {
+                XSTQ (HHDO + Local5 + 160, XVWD (Local1 + 160, Ones))
+                XSTQ (HHDO + Local5 + 168, XVWD (Local1 + 168, Ones))
+                VREF (XVWD (Local1 + 160, Ones))
             }
             Local4 = UNXT (Arg0, Local2, Local3)
             While (Local4 < Local3)
@@ -5311,49 +5735,114 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (XVWD (Arg1 + 14 * 8, Ones) == 247) { Return (SYWI (Arg0, Arg1)) }
         Local0 = XVWD (Arg1 + 8 * 8, Ones) & 0xFFFFFFFF
         Local1 = XVWD (Arg1 + 12 * 8, Ones) & 0xFFFFFFFF
-        If (Local1 & ~One) { Return (Zero - 22) } // WNOHANG
+        // WNOHANG, WUNTRACED, WCONTINUED, __WNOTHREAD, __WALL and __WCLONE
+        If (Local1 & ~0xE000000B) { Return (Zero - 22) }
         Local2 = XVWD (Arg0 + TSPR, Ones)
         Local3 = PRHD
         Local4 = Zero
         While (Local3)
         {
-            Local5 = XVWD (Local3 + PRID, Ones)
-            // All tasks share the boot process's group.
-            If (XVWD (Local3 + PRPA, Ones) == Local2 &&
-                (!Local0 || Local0 == 0xFFFFFFFF || Local0 == Local5 ||
-                 Local0 == ((Zero - UPID) & 0xFFFFFFFF)))
+            If (XVWD (Local3 + PRPA, Ones) == Local2 && WMAT (Local2, Local3, Local0))
             {
                 Local4 = One
-                If (!XVWD (Local3 + PRTK, Ones))
+                Local5 = WIEV (Local3, (Local1 & 0xA) | 4)
+                If (Local5)
                 {
-                    Local6 = XVWD (Arg1 + 9 * 8, Ones)
-                    Local7 = XVWD (Arg1 + 5 * 8, Ones)
-                    If ((Local6 && !URNG (Arg0, Local6, SizeOf (WSTA), WRIT)) ||
-                        (Local7 && !URNG (Arg0, Local7, SizeOf (WRUS), WRIT)))
-                    {
-                        Return (Zero - 14) // Leave the child available for another wait.
-                    }
-                    If (Local6)
-                    {
-                        WVAL = XVWD (Local3 + PRST, Ones)
-                        If (!UCOP (Arg0, Local6, XADR (WSTA), SizeOf (WSTA)))
-                        {
-                            Return (Zero - 14)
-                        }
-                    }
-                    If (Local7 && !UCOP (Arg0, Local7, XADR (WRUS), SizeOf (WRUS)))
-                    {
-                        Return (Zero - 14)
-                    }
-                    PRDL (Local3)
+                    Local6 = Local5 & 0xFF
+                    If (Local6 == 5) { Local6 = (Local5 & 0xFF00) | 0x7F }
+                    ElseIf (Local6 == 6) { Local6 = 0xFFFF }
+                    Else { Local6 = XVWD (Local3 + PRST, Ones) }
+                    // On a fault, leave the event for another wait.
+                    If (!WSTO (Arg0, Arg1, Local6)) { Return (Zero - 14) }
+                    Local5 = XVWD (Local3 + PRID, Ones)
+                    WICN (Local3)
                     Return (Local5)
                 }
             }
             Local3 = XVWD (Local3, Ones)
         }
         If (!Local4) { Return (Zero - 10) } // ECHILD
-        If (Local1) { Return (Zero) }
+        If (Local1 & One) { Return (Zero) }
         Return (Ones)
+    }
+
+    // wait4's status and rusage stores; Zero on a fault.
+    Method (WSTO, 3, NotSerialized)
+    {
+        Local0 = XVWD (Arg1 + 9 * 8, Ones)
+        Local1 = XVWD (Arg1 + 5 * 8, Ones)
+        If (Local0)
+        {
+            If (!URNG (Arg0, Local0, SizeOf (WSTA), WRIT)) { Return (Zero) }
+        }
+        If (Local1)
+        {
+            If (!URNG (Arg0, Local1, SizeOf (WRUS), WRIT)) { Return (Zero) }
+        }
+        If (Local0)
+        {
+            WVAL = Arg2
+            If (!UCOP (Arg0, Local0, XADR (WSTA), SizeOf (WSTA))) { Return (Zero) }
+        }
+        If (Local1)
+        {
+            If (!UCOP (Arg0, Local1, XADR (WRUS), SizeOf (WRUS))) { Return (Zero) }
+        }
+        Return (One)
+    }
+
+    // Whether child record Arg1 matches wait4's pid Arg2 for parent record Arg0:
+    // -1 any child, 0 the caller's group, below -1 that group, else that PID.
+    Method (WMAT, 3, NotSerialized)
+    {
+        If (Arg2 == 0xFFFFFFFF) { Return (One) }
+        If (!Arg2) { Return (XVWD (Arg1 + PRPG, Ones) == XVWD (Arg0 + PRPG, Ones)) }
+        If (Arg2 > 0x7FFFFFFF) { Return (XVWD (Arg1 + PRPG, Ones) == 0x100000000 - Arg2) }
+        Return (XVWD (Arg1 + PRID, Ones) == Arg2)
+    }
+
+    // waitid's P_ALL, P_PID and P_PGID selection.
+    Method (WIDM, 3, NotSerialized)
+    {
+        If (!Arg1) { Return (One) }
+        If (Arg1 == One) { Return (XVWD (Arg0 + PRID, Ones) == Arg2) }
+        Return (XVWD (Arg0 + PRPG, Ones) == Arg2)
+    }
+
+    // The event child record Arg0 can report under waitid options Arg1
+    // (WSTOPPED 2, WEXITED 4, WCONTINUED 8): a CLD_* code in bits 0-7 and
+    // si_status in bits 8-15, or Zero.
+    Method (WIEV, 2, NotSerialized)
+    {
+        If (!XVWD (Arg0 + PRTK, Ones))
+        {
+            If (!(Arg1 & 4)) { Return (Zero) }
+            Local0 = XVWD (Arg0 + PRST, Ones)
+            // CLD_EXITED with the exit code, or CLD_KILLED with the signal.
+            If (Local0 & 0x7F) { Return (2 | ((Local0 & 0x7F) << 8)) }
+            Return (One | (Local0 & 0xFF00))
+        }
+        Local0 = XVWD (Arg0 + PRJS, Ones)
+        If (Arg1 & 2)
+        {
+            If (Local0 & JCRS) { Return (5 | (Local0 & 0xFF00)) } // CLD_STOPPED
+        }
+        If (Arg1 & 8)
+        {
+            If (Local0 & JCRC) { Return (6 | (18 << 8)) } // CLD_CONTINUED, SIGCONT
+        }
+        Return (Zero)
+    }
+
+    // Consume the event WIEV reported: reap a zombie, or clear the report.
+    Method (WICN, 1, NotSerialized)
+    {
+        If (!XVWD (Arg0 + PRTK, Ones))
+        {
+            PRDL (Arg0)
+            Return ()
+        }
+        XSTQ (Arg0 + PRJS, XVWD (Arg0 + PRJS, Ones) & ~(JCRS | JCRC))
     }
 
     Name (WSIF, Buffer (128) {}) // Linux siginfo_t for waitid
@@ -5368,10 +5857,9 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         }
     }
 
-    // waitid (idtype, id, infop, options, rusage). Only exits are reported
-    // (stopped and continued children never happen here). WNOWAIT leaves
-    // the child to be waited for again; Firefox's process watcher peeks
-    // that way before reaping. Returns Ones when the caller must block.
+    // waitid (idtype, id, infop, options, rusage). WNOWAIT leaves the event
+    // to be waited for again; Firefox's process watcher peeks that way
+    // before reaping. Returns Ones when the caller must block.
     Method (SYWI, 2, NotSerialized)
     {
         Local0 = XVWD (Arg1 + 8 * 8, Ones) & 0xFFFFFFFF // idtype
@@ -5383,44 +5871,37 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (!(Local7 & 0xE)) { Return (Zero - 22) }
         If (Local0 > 2) { Return (Zero - 22) } // P_PIDFD: no pidfds
         If (Local0 == One && !Local1) { Return (Zero - 22) }
-        // All tasks share the boot process's group.
-        If (Local0 == 2 && Local1 && Local1 != UPID) { Return (Zero - 10) }
-        If (Local6 && !URNG (Arg0, Local6, SizeOf (WSIF), WRIT)) { Return (Zero - 14) }
         Local2 = XVWD (Arg0 + TSPR, Ones)
+        If (Local0 == 2 && !Local1) { Local1 = XVWD (Local2 + PRPG, Ones) } // The caller's group
+        If (Local6)
+        {
+            If (!URNG (Arg0, Local6, SizeOf (WSIF), WRIT)) { Return (Zero - 14) }
+        }
         Local3 = PRHD
         Local4 = Zero
         While (Local3)
         {
-            Local5 = XVWD (Local3 + PRID, Ones)
-            If (XVWD (Local3 + PRPA, Ones) == Local2 && (Local0 != One || Local1 == Local5))
+            If (XVWD (Local3 + PRPA, Ones) == Local2 && WIDM (Local3, Local0, Local1))
             {
                 Local4 = One
-                If (!XVWD (Local3 + PRTK, Ones) && (Local7 & 4))
+                Local5 = WIEV (Local3, Local7)
+                If (Local5)
                 {
                     WSCL ()
+                    EXLE (XADR (WSIF), Zero, 17, 4) // SIGCHLD
+                    EXLE (XADR (WSIF), 8, Local5 & 0xFF, 4)
+                    EXLE (XADR (WSIF), 16, XVWD (Local3 + PRID, Ones), 4)
+                    EXLE (XADR (WSIF), 24, (Local5 >> 8) & 0xFF, 4)
                     If (Local6)
                     {
-                        Local0 = XVWD (Local3 + PRST, Ones)
-                        // CLD_EXITED with the exit code, or CLD_KILLED with the signal.
-                        Local1 = One
-                        Local2 = (Local0 >> 8) & 0xFF
-                        If (Local0 & 0x7F)
-                        {
-                            Local1 = 2
-                            Local2 = Local0 & 0x7F
-                        }
-                        EXLE (XADR (WSIF), Zero, 17, 4) // SIGCHLD
-                        EXLE (XADR (WSIF), 8, Local1, 4)
-                        EXLE (XADR (WSIF), 16, Local5, 4)
-                        EXLE (XADR (WSIF), 24, Local2, 4)
                         If (!UCOP (Arg0, Local6, XADR (WSIF), SizeOf (WSIF))) { Return (Zero - 14) }
                     }
-                    Local0 = XVWD (Arg1 + 7 * 8, Ones) // rusage
-                    If (Local0 && !UCOP (Arg0, Local0, XADR (WRUS), SizeOf (WRUS)))
+                    Local5 = XVWD (Arg1 + 7 * 8, Ones) // rusage
+                    If (Local5)
                     {
-                        Return (Zero - 14)
+                        If (!UCOP (Arg0, Local5, XADR (WRUS), SizeOf (WRUS))) { Return (Zero - 14) }
                     }
-                    If (!(Local7 & 0x01000000)) { PRDL (Local3) }
+                    If (!(Local7 & 0x01000000)) { WICN (Local3) }
                     Return (Zero)
                 }
             }
@@ -5431,7 +5912,10 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         {
             // WNOHANG with nothing to report: si_pid 0.
             WSCL ()
-            If (Local6 && !UCOP (Arg0, Local6, XADR (WSIF), SizeOf (WSIF))) { Return (Zero - 14) }
+            If (Local6)
+            {
+                If (!UCOP (Arg0, Local6, XADR (WSIF), SizeOf (WSIF))) { Return (Zero - 14) }
+            }
             Return (Zero)
         }
         Return (Ones)
@@ -5476,7 +5960,221 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Method (TKIL, 1, NotSerialized)
     {
         XSTQ (Arg0 + TSKX, One)
+        If (XVWD (Arg0 + TSST, Ones))
+        {
+            XSTQ (Arg0 + TSST, Zero)
+            SQAP (Arg0)
+            Return ()
+        }
         SGWK (Arg0)
+    }
+
+    // Job control: process groups, sessions, stop and continue.
+    // A stop is per process. The thread that takes a stop signal parks
+    // (TSST) and marks the record stopped; the other threads park at their
+    // next dispatch. A parked task is on no queue; JCCN requeues it.
+
+    // The process record with PID Arg0, including zombies, or Zero.
+    Method (JCFP, 1, NotSerialized)
+    {
+        If (!Arg0 || Arg0 > 0x7FFFFFFF) { Return (Zero) }
+        Local0 = PRHD
+        While (Local0)
+        {
+            If (XVWD (Local0 + PRID, Ones) == Arg0) { Return (Local0) }
+            Local0 = XVWD (Local0, Ones)
+        }
+        Return (Zero)
+    }
+
+    // Whether process group Arg0 exists, in session Arg1 unless it is Ones.
+    Method (JCPX, 2, NotSerialized)
+    {
+        Local0 = PRHD
+        While (Local0)
+        {
+            If (XVWD (Local0 + PRPG, Ones) == Arg0)
+            {
+                If (Arg1 == Ones) { Return (One) }
+                If (XVWD (Local0 + PRSI, Ones) == Arg1) { Return (One) }
+            }
+            Local0 = XVWD (Local0, Ones)
+        }
+        Return (Zero)
+    }
+
+    // POSIX orphaned process group: no live member has a parent in another
+    // group of session Arg1.
+    Method (JCOR, 2, NotSerialized)
+    {
+        Local0 = PRHD
+        While (Local0)
+        {
+            If (XVWD (Local0 + PRPG, Ones) == Arg0 && XVWD (Local0 + PRTK, Ones))
+            {
+                Local1 = XVWD (Local0 + PRPA, Ones)
+                If (Local1)
+                {
+                    If (XVWD (Local1 + PRPG, Ones) != Arg0 && XVWD (Local1 + PRSI, Ones) == Arg1)
+                    {
+                        Return (Zero)
+                    }
+                }
+            }
+            Local0 = XVWD (Local0, Ones)
+        }
+        Return (One)
+    }
+
+    // getpgid (Arg1) or, with Arg2, getsid (Arg1); PID zero is the caller.
+    Method (JCGG, 3, NotSerialized)
+    {
+        Local0 = XVWD (Arg0 + TSPR, Ones)
+        If (Arg1) { Local0 = JCFP (Arg1) }
+        If (!Local0) { Return (Zero - 3) } // ESRCH
+        If (Arg2) { Return (XVWD (Local0 + PRSI, Ones)) }
+        Return (XVWD (Local0 + PRPG, Ones))
+    }
+
+    // setsid: fails for a process group leader.
+    Method (JCSS, 1, NotSerialized)
+    {
+        Local0 = XVWD (Arg0 + TSPR, Ones)
+        Local1 = XVWD (Local0 + PRID, Ones)
+        If (JCPX (Local1, Ones)) { Return (Zero - One) } // EPERM
+        XSTQ (Local0 + PRPG, Local1)
+        XSTQ (Local0 + PRSI, Local1)
+        Return (Local1)
+    }
+
+    // setpgid (Arg1, Arg2) for the caller or one of its children.
+    Method (JCSG, 3, NotSerialized)
+    {
+        If (Arg1 > 0x7FFFFFFF || Arg2 > 0x7FFFFFFF) { Return (Zero - 22) }
+        Local0 = XVWD (Arg0 + TSPR, Ones)
+        Local1 = Local0
+        If (Arg1 && Arg1 != XVWD (Local0 + PRID, Ones))
+        {
+            Local1 = JCFP (Arg1)
+            If (!Local1) { Return (Zero - 3) }
+            If (XVWD (Local1 + PRPA, Ones) != Local0) { Return (Zero - 3) }
+            If (XVWD (Local1 + PRSI, Ones) != XVWD (Local0 + PRSI, Ones)) { Return (Zero - One) }
+        }
+        Local2 = XVWD (Local1 + PRID, Ones)
+        If (!Arg2) { Arg2 = Local2 }
+        If (XVWD (Local1 + PRSI, Ones) == Local2) { Return (Zero - One) } // A session leader
+        If (Arg2 != Local2)
+        {
+            If (!JCPX (Arg2, XVWD (Local0 + PRSI, Ones))) { Return (Zero - One) }
+        }
+        XSTQ (Local1 + PRPG, Arg2)
+        Return (Zero)
+    }
+
+    // Send signal Arg2 to process record Arg1 with siginfo Arg3 and Arg4 (see
+    // SGQI). Arg0 is the sending task, which is not woken, or Zero.
+    Method (SGPR, 5, NotSerialized)
+    {
+        Local0 = TGLV (XVWD (Arg1 + PRTK, Ones))
+        If (!Local0 || !Arg2) { Return () }
+        SGQI (Local0, Arg2, Arg3, Arg4)
+        If (Local0 != Arg0 && SGPN (Local0)) { SGWK (Local0) }
+    }
+
+    // Send a signal to every live process of group Arg1; ESRCH if none.
+    Method (SGPG, 5, NotSerialized)
+    {
+        Local0 = PRHD
+        Local1 = Zero
+        While (Local0)
+        {
+            If (XVWD (Local0 + PRPG, Ones) == Arg1 && XVWD (Local0 + PRTK, Ones))
+            {
+                Local1 = One
+                SGPR (Arg0, Local0, Arg2, Arg3, Arg4)
+            }
+            Local0 = XVWD (Local0, Ones)
+        }
+        If (!Local1) { Return (Zero - 3) }
+        Return (Zero)
+    }
+
+    // Tell the parent of process record Arg0 that it stopped or continued:
+    // SIGCHLD with CLD_* code Arg1 and status Arg2 unless the parent set
+    // SA_NOCLDSTOP, and a recheck of a wait the parent is blocked in.
+    Method (JCNT, 3, NotSerialized)
+    {
+        Local1 = XVWD (Arg0 + PRPA, Ones)
+        If (!Local1) { Return () }
+        Local2 = XVWD (Local1 + PRTK, Ones)
+        If (!Local2) { Return () }
+        Local3 = TGLV (Local2)
+        If (!(XVWD (Local2 + TSAC + 16 * 32 + 8, Ones) & One) && Local3)
+        {
+            SGQI (Local3, 17, Arg1 | (Arg2 << 32), XVWD (Arg0 + PRID, Ones) & 0xFFFFFFFF)
+        }
+        Local5 = XVWD (Local1 + PRWT, Ones)
+        If (!Local5)
+        {
+            If (Local3)
+            {
+                If (SGPN (Local3)) { SGWK (Local3) }
+            }
+            Return ()
+        }
+        Local3 = XVWD (Local5 + TSFR, Ones)
+        Local4 = SYWT (Local5, Local3)
+        If (Local4 != Ones)
+        {
+            XSTQ (Local1 + PRWT, Zero)
+            XSTQ (Local3 + 14 * 8, Local4)
+            SQAP (Local5)
+        }
+        ElseIf (SGPN (Local5)) { SGWK (Local5) }
+    }
+
+    // Task Arg0 took stop signal Arg1: park it and stop its process.
+    Method (JCSP, 2, NotSerialized)
+    {
+        XSTQ (Arg0 + TSST, One)
+        Local0 = XVWD (Arg0 + TSPR, Ones)
+        If (XVWD (Local0 + PRJS, Ones) & JCSB) { Return () }
+        XSTQ (Local0 + PRJS, JCSB | JCRS | (Arg1 << 8))
+        JCNT (Local0, 5, Arg1) // CLD_STOPPED
+    }
+
+    // At dispatch: park task Arg0 if its process is stopped. SIGKILL and
+    // a pending exit still run.
+    Method (JCPK, 1, NotSerialized)
+    {
+        Local0 = XVWD (Arg0 + TSPR, Ones)
+        If (!Local0) { Return (Zero) }
+        If (!(XVWD (Local0 + PRJS, Ones) & JCSB)) { Return (Zero) }
+        If (XVWD (Arg0 + TSPE, Ones) & 0x100) { Return (Zero) }
+        XSTQ (Arg0 + TSST, One)
+        Return (One)
+    }
+
+    // SIGCONT or SIGKILL was sent to process record Arg0: discard its
+    // pending stop signals and, if it is stopped, requeue its parked tasks.
+    Method (JCCN, 1, NotSerialized)
+    {
+        Local0 = XVWD (Arg0 + PRTK, Ones)
+        If (!Local0) { Return () }
+        Local1 = Local0
+        While (Local1)
+        {
+            XSTQ (Local1 + TSPE, XVWD (Local1 + TSPE, Ones) & ~JCSM)
+            If (XVWD (Local1 + TSST, Ones))
+            {
+                XSTQ (Local1 + TSST, Zero)
+                SQAP (Local1)
+            }
+            Local1 = XVWD (Local1 + TSTN, Ones)
+        }
+        If (!(XVWD (Arg0 + PRJS, Ones) & JCSB)) { Return () }
+        XSTQ (Arg0 + PRJS, JCRC)
+        JCNT (Arg0, 6, 18) // CLD_CONTINUED, SIGCONT
     }
 
     // Make every other live member of Arg0's group exit.
@@ -5944,7 +6642,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // KPDM prints only the eight most expensive syscall numbers per interval.
     // Set KPRF to One to enable it; the dump stalls every CPU while it writes
     // to COM1, so leave it off for interactive use.
-    Name (KPRF, Zero)
+    Name (KPRF, One) // TEMP measurement
     Name (KPSB, Buffer (512 * 16) {})
     Name (KPFN, Zero)
     Name (KPFC, Zero)
@@ -5975,13 +6673,61 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         XSTQ (Local0 + 8, XVWD (Local0 + 8, Ones) + Arg1)
     }
 
+    // TEMP: split mmap cost by kind (slot 0x1F0 | anon 1 | fixed 2 | >1 MiB 4 | error 8).
+    Method (KPMM, 2, NotSerialized)
+    {
+        Local0 = XVWD (Arg0 + TSFR, Ones)
+        Local1 = 0x1F0
+        If (XVWD (Local0 + 5 * 8, Ones) & 0x20) { Local1 |= One }
+        If (XVWD (Local0 + 5 * 8, Ones) & 0x100010) { Local1 |= 2 }
+        If (XVWD (Local0 + 9 * 8, Ones) > 0x100000) { Local1 |= 4 }
+        If (XVWD (Local0 + 14 * 8, Ones) >> 63) { Local1 |= 8 }
+        KPSY (Local1, Arg1)
+        If (Local1 == 0x1F4)
+        {
+            Increment (KPMC)
+            If (KPMC & 0xFF) { Return (Zero) }
+            Local2 = UFDL (Arg0, XVWD (Local0 + 7 * 8, Ones) & 0xFFFFFFFF)
+            Local3 = Zero
+            If (Local2) { Local3 = XVWD (Local2, Ones) }
+            Local4 = XVWD (Arg0 + TSPR, Ones)
+            Local5 = Zero
+            While (Local5 < 16)
+            {
+                Local6 = XBYT (Local4 + PRNM + Local5)
+                If (!Local6) { Break }
+                SPUT (Local6)
+                Increment (Local5)
+            }
+            SPNM (" KPMM len=0x", XVWD (Local0 + 9 * 8, Ones))
+            SPNM (" off=0x", XVWD (Local0 + 6 * 8, Ones))
+            SPNM (" prot=0x", XVWD (Local0 + 12 * 8, Ones))
+            SPNM (" flags=0x", XVWD (Local0 + 5 * 8, Ones))
+            If (Local3)
+            {
+                SPNM (" size=0x", XVWD (Local3 + VNSZ, Ones))
+                SPNM (" ino=0x", XVWD (Local3 + VNIN, Ones))
+            }
+            SPNM (" us=0x", Arg1 / CTMH)
+            SPNM (" pid=0x", XVWD (Local4 + PRID, Ones))
+            SPNM (" rip=0x", XVWD (Local0 + 15 * 8, Ones))
+            SPNM (" hint=0x", XVWD (Local0 + 8 * 8, Ones))
+            SPNM (" ret=0x", XVWD (Local0 + 14 * 8, Ones))
+            SPNM (" ufnd_us=0x", KPA1 / CTMH)
+            SPNM (" ummp_us=0x", KPA2 / CTMH)
+            SPUT (0x0D)
+            SPUT (0x0A)
+        }
+    }
+    Name (KPMC, Zero)
+
     Method (KPDM, 0, NotSerialized)
     {
         Local0 = MNOW ()
         If (!CTMH || !Local0) { Return (Zero) }
         If (!KPNX)
         {
-            KPNX = Local0 + 10000000000
+            KPNX = Local0 + 2000000000 // TEMP 2 s
             KPST = Local0
             Return (Zero)
         }
@@ -5996,6 +6742,11 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         SPNM (" spin_us=0x", XLKP (0x102) / CTMH)
         SPNM (" maxhold_us=0x", XLKP (0x103) / CTMH)
         SPNM (" cr3_us=0x", XLKP (0x104) / CTMH)
+        SPNM (" gc_skips=0x", XLKP (0x105))
+        SPNM (" sub_spin_us=0x", XLKP (0x106) / CTMH)
+        SPNM (" order_errs=0x", XLKP (0x107))
+        SPNM (" fast_faults=0x", XLKP (0x108))
+        SPNM (" fast_syscalls=0x", XLKP (0x109))
         SPUT (0x0D)
         SPUT (0x0A)
         SPNM ("KPROF epoll ready=0x", EPIM)
@@ -6019,7 +6770,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         SKNP = Zero
         SKNC = Zero
         Local1 = Zero
-        While (Local1 < 8)
+        While (Local1 < 16) // TEMP 16
         {
             Local2 = Zero // Scan for the largest accumulated syscall cost.
             Local3 = Zero
@@ -6078,7 +6829,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         KPLN = Zero
         KPLW = Zero
         KPST = Local0
-        KPNX = Local0 + 10000000000
+        KPNX = Local0 + 2000000000 // TEMP 2 s
         Return (Zero)
     }
 
@@ -6372,7 +7123,27 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             Return (Zero - 22)
         }
         If (!(Local0 || Local1)) { Return (Zero) }
+        XSTQ (Arg0 + TSRM, XVWD (XVWD (Arg0 + TSFR, Ones) + 9 * 8, Ones)) // rem
         Return (SLIN (Arg0, MNOW () + Local0 * 1000000000 + Local1))
+    }
+
+    Name (SLRB, Buffer (16) {}) // struct timespec left in an interrupted sleep
+
+    // A signal interrupted the sleep of Arg0: store the time left in its
+    // rem argument, as Linux does for relative sleeps. Callers such as
+    // ncurses' napms retry with it after EINTR.
+    Method (SLRM, 1, NotSerialized)
+    {
+        Local0 = XVWD (Arg0 + TSRM, Ones)
+        XSTQ (Arg0 + TSRM, Zero)
+        If (!Local0) { Return () }
+        Local1 = XVWD (Arg0 + TSDL, Ones)
+        Local2 = MNOW ()
+        Local3 = Zero
+        If (Local1 > Local2) { Local3 = Local1 - Local2 }
+        XSTQ (XADR (SLRB), Local3 / 1000000000)
+        XSTQ (XADR (SLRB) + 8, Local3 % 1000000000)
+        UCOP (Arg0, Local0, XADR (SLRB), 16)
     }
 
     // Queue Arg0 on the ordered sleep list until monotonic time Arg1.
@@ -6548,9 +7319,11 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 Local2 -= RTBS
             }
             If (Local2 <= MNOW ()) { Return (Zero) }
+            XSTQ (Arg0 + TSRM, Zero) // An absolute sleep leaves rem alone.
             Return (SLIN (Arg0, Local2))
         }
         If (!Local2) { Return (Zero) }
+        XSTQ (Arg0 + TSRM, XVWD (XVWD (Arg0 + TSFR, Ones) + 5 * 8, Ones)) // rem
         Return (SLIN (Arg0, MNOW () + Local2))
     }
 
@@ -6974,7 +7747,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     }
 
     // eventfd: an open description marked by EFND with a 64-bit counter.
-    // Blocking reads and writes wait on the socket list and retry when SKCH
+    // Blocking reads and writes wait on the socket list and retry when XWKA
     // reports a change, which also rechecks poll and epoll waiters.
     Name (EFND, Buffer (432) {}) // eventfd vnode identity; VNSL bytes, see MFND
     Name (EFCT, 48) // Counter
@@ -7057,6 +7830,8 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Name (STTY, 2304) // Terminal stream role: 1 master, 2 slave
     Name (STTM, 2312) // Slave's Linux x86-64 termios (36 bytes)
     Name (STWS, 2352) // Slave's struct winsize (8 bytes)
+    Name (STPG, 2408) // Slave's foreground process group, zero before TIOCSCTTY
+    Name (STSI, 2416) // Session the slave is the controlling terminal of, or zero
     Name (SKAH, 2360) // First queued descriptor record
     Name (SKAT, 2368) // Last queued descriptor record
     // Socket type: 0 byte stream; 2 (SOCK_DGRAM pair) or 5 (SOCK_SEQPACKET)
@@ -7066,6 +7841,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Name (SKTY, 2384)
     Name (SKPC, 2392) // SO_PASSCRED
     Name (SKOW, 2400) // Creator's pid, reported to the peer by SO_PEERCRED
+    Name (SKSD, 2424) // shutdown(): 1 SHUT_RD, 2 SHUT_WR
     Name (STDF, Buffer (36)
     {
         0x00, 0x05, 0x00, 0x00, // ICRNL | IXON
@@ -7075,17 +7851,16 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         0, 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0
     })
     Name (SKWH, Zero) // Tasks waiting for socket I/O
-    Name (SKCH, Zero) // A socket state change can unblock a waiter.
-
-    // Filtered wakeups. SKCH = One makes SKNT recheck every poll, epoll and
+    // Filtered wakeups. XWKA () makes SKNT recheck every poll, epoll and
     // socket I/O waiter. Hot paths that know which object changed call SKCG
-    // instead, which sets that object's bit in SKCB. Each waiter keeps a
+    // instead, which sets that object's signature bit (XWKB). Both marks are
+    // native atomics (boot.c), so code without the scheduler lock may set
+    // them; SKNT takes them under it. Each waiter keeps a
     // 64-bit signature of the objects its readiness depends on (TSPD, TSSD),
-    // and SKNT rechecks only the waiters whose signature meets SKCB. A
+    // and SKNT rechecks only the waiters whose signature meets the marks. A
     // signature of Ones depends on everything. The readiness of a unix socket
     // or pipe end X comes from its own ring and from its peer's ring, so its
     // signature covers X and SKPR of X, and a ring change marks the ring's owner.
-    Name (SKCB, Zero) // Objects changed since the last SKNT
     Name (PDEP, Zero) // Signature accumulated by PRDY and EPSN during one scan
 
     Method (PDHB, 1, NotSerialized)
@@ -7096,7 +7871,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // Readiness of object Arg0 may have changed.
     Method (SKCG, 1, NotSerialized)
     {
-        SKCB |= PDHB (Arg0)
+        XWKB (PDHB (Arg0))
     }
 
     // Signature of unix socket or pipe end Arg0: itself and its peer.
@@ -7134,11 +7909,18 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Name (SKNP, Zero)
     Name (SKNC, Zero)
 
-    // The terminal emulator resized slave Arg1: send SIGWINCH to every
-    // process with it on stdin, stdout or stderr. Without process groups this
-    // stands in for the foreground group; SIGWINCH is ignored by default.
+    // The terminal emulator resized slave Arg1: send SIGWINCH to its
+    // foreground group. Before a session claims the terminal, every process
+    // with it on stdin, stdout or stderr stands in for that group. SIGWINCH
+    // is ignored by default.
     Method (STWN, 2, NotSerialized)
     {
+        Local0 = XVWD (Arg1 + STPG, Ones)
+        If (Local0)
+        {
+            SGPG (Arg0, Local0, 28, 0x80, Zero) // SI_KERNEL
+            Return ()
+        }
         Local0 = PRHD
         While (Local0)
         {
@@ -7199,7 +7981,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             If (Arg2 == 0x5404)
             {
                 XSTQ (Local2 + SKRH, XVWD (Local2 + SKRT, Ones))
-                SKCH = One
+                XWKA ()
             }
             Return (Zero)
         }
@@ -7215,7 +7997,134 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             If (XVWD (Local2 + STWS, Ones) != Local3) { STWN (Arg0, Local2) }
             Return (Zero)
         }
+        Local3 = XVWD (Arg0 + TSPR, Ones)
+        Local4 = XVWD (Local3 + PRSI, Ones)
+        If (Arg2 == 0x540E) // TIOCSCTTY: a session leader takes the terminal.
+        {
+            If (Local4 != XVWD (Local3 + PRID, Ones)) { Return (Zero - One) }
+            XSTQ (Local2 + STSI, Local4)
+            XSTQ (Local2 + STPG, XVWD (Local3 + PRPG, Ones))
+            Return (Zero)
+        }
+        // The other job-control calls need the caller's controlling
+        // terminal, or the master side.
+        If (Local0 == 2 && XVWD (Local2 + STSI, Ones) != Local4) { Return (Zero - 25) }
+        If (!XVWD (Local2 + STSI, Ones)) { Return (Zero - 25) }
+        If (Arg2 == 0x540F || Arg2 == 0x5429) // TIOCGPGRP, TIOCGSID
+        {
+            Local5 = STPG
+            If (Arg2 == 0x5429) { Local5 = STSI }
+            XSTQ (XADR (STIB), XVWD (Local2 + Local5, Ones))
+            If (!UCOP (Arg0, Arg3, XADR (STIB), 4)) { Return (Zero - 14) }
+            Return (Zero)
+        }
+        If (Arg2 == 0x5410) // TIOCSPGRP
+        {
+            If (!UCPY (Arg0, XADR (STIB), Arg3, 4)) { Return (Zero - 14) }
+            Local5 = XVWD (XADR (STIB), Ones) & 0xFFFFFFFF
+            If (Local5 > 0x7FFFFFFF) { Return (Zero - 22) }
+            If (!JCPX (Local5, XVWD (Local2 + STSI, Ones))) { Return (Zero - One) }
+            XSTQ (Local2 + STPG, Local5)
+            Return (Zero)
+        }
+        If (Arg2 == 0x5422) // TIOCNOTTY
+        {
+            If (Local4 == XVWD (Local3 + PRID, Ones))
+            {
+                STHU (Arg0, Local2, Zero)
+            }
+            Return (Zero)
+        }
         Return (Zero - 25)
+    }
+
+    Name (STIB, Buffer (256) {})
+
+    // The controlling session of slave Arg1 ends: SIGHUP and SIGCONT to its
+    // foreground group, with Arg2 SIGHUP to its leader too, and the slave is
+    // released. Arg0 is the calling task, or Zero.
+    Method (STHU, 3, NotSerialized)
+    {
+        Local0 = XVWD (Arg1 + STSI, Ones)
+        If (!Local0) { Return () }
+        Local1 = XVWD (Arg1 + STPG, Ones)
+        XSTQ (Arg1 + STSI, Zero)
+        XSTQ (Arg1 + STPG, Zero)
+        If (Local1)
+        {
+            SGPG (Arg0, Local1, One, 0x80, Zero)
+            SGPG (Arg0, Local1, 18, 0x80, Zero)
+        }
+        If (!Arg2) { Return () }
+        Local2 = JCFP (Local0)
+        If (Local2)
+        {
+            If (XVWD (Local2 + PRPG, Ones) != Local1) { SGPR (Arg0, Local2, One, 0x80, Zero) }
+        }
+    }
+
+    // Line discipline signals for a master write of Arg3 bytes at user
+    // address Arg2 into slave Arg1. With ISIG and a foreground group, the
+    // VINTR, VQUIT and VSUSP characters signal that group instead of being
+    // queued, and flush pending input unless NOFLSH is set. Returns how many
+    // leading bytes to write normally; Zero when the first byte was consumed.
+    Method (STIS, 4, NotSerialized)
+    {
+        Local0 = XVWD (Arg1 + STTM + 12, Ones) & 0xFFFFFFFF // c_lflag
+        If (!(Local0 & One)) { Return (Arg3) } // ISIG
+        Local1 = XVWD (Arg1 + STPG, Ones)
+        If (!Local1) { Return (Arg3) }
+        If (Arg3 > SizeOf (STIB)) { Arg3 = SizeOf (STIB) }
+        If (!UCPY (Arg0, XADR (STIB), Arg2, Arg3)) { Return (Arg3) } // The write faults.
+        Local2 = Zero
+        While (Local2 < Arg3)
+        {
+            Local3 = XBYT (XADR (STIB) + Local2)
+            Local4 = Zero
+            // c_cc starts at byte 17; zero is _POSIX_VDISABLE.
+            If (Local3)
+            {
+                If (Local3 == XBYT (Arg1 + STTM + 17)) { Local4 = 2 } // VINTR: SIGINT
+                ElseIf (Local3 == XBYT (Arg1 + STTM + 18)) { Local4 = 3 } // VQUIT: SIGQUIT
+                ElseIf (Local3 == XBYT (Arg1 + STTM + 27)) { Local4 = 20 } // VSUSP: SIGTSTP
+            }
+            If (Local4)
+            {
+                If (Local2) { Return (Local2) }
+                If (!(Local0 & 0x80)) // NOFLSH
+                {
+                    XSTQ (Arg1 + SKRH, XVWD (Arg1 + SKRT, Ones))
+                    SKCG (Arg1)
+                }
+                SGPG (Arg0, Local1, Local4, 0x80, Zero) // SI_KERNEL
+                Return (Zero)
+            }
+            Increment (Local2)
+        }
+        Return (Arg3)
+    }
+
+    // A read of slave Arg1 by task Arg0 from a background group of the
+    // terminal's session: SIGTTIN to that group, then the read restarts
+    // once the group is in the foreground. EIO when SIGTTIN is ignored or
+    // blocked, or the group is orphaned. Zero when the read may proceed.
+    Method (STBG, 2, NotSerialized)
+    {
+        Local0 = XVWD (Arg0 + TSPR, Ones)
+        If (!Local0) { Return (Zero) }
+        Local1 = XVWD (Arg1 + STSI, Ones)
+        If (!Local1 || XVWD (Local0 + PRSI, Ones) != Local1) { Return (Zero) }
+        Local2 = XVWD (Arg1 + STPG, Ones)
+        Local3 = XVWD (Local0 + PRPG, Ones)
+        If (!Local2 || Local2 == Local3) { Return (Zero) }
+        If (SGIG (Arg0, 21) || (XVWD (Arg0 + TSMA, Ones) & 0x100000) || JCOR (Local3, Local1))
+        {
+            Return (Zero - 5)
+        }
+        SGPG (Arg0, Local3, 21, 0x80, Zero)
+        Local4 = XVWD (Arg0 + TSFR, Ones)
+        XSTQ (Arg0 + TSOR, XVWD (Local4 + 14 * 8, Ones) + One)
+        Return (Zero - 4)
     }
 
     Method (SKFD, 2, NotSerialized)
@@ -7259,10 +8168,11 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Method (SKUP, 1, NotSerialized)
     {
         Local0 = XVWD (Arg0 + SKPR, Ones)
+        If (Local0 && XVWD (Arg0 + STTY, Ones) == One) { STHU (Zero, Local0, One) }
         If (Local0)
         {
             XSTQ (Local0 + SKPR, Zero)
-            SKCH = One
+            XWKA ()
         }
         Local0 = XVWD (Arg0 + SKAH, Ones)
         While (Local0)
@@ -7507,7 +8417,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Else { XSTQ (Local2 + SKQH, Local4) }
         XSTQ (Local2 + SKQT, Local4)
         XSTQ (Local2 + SKQN, Local3 + One)
-        SKCH = One
+        XWKA ()
         Return (Zero)
     }
 
@@ -7701,7 +8611,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     {
         If (XVWD (Arg1 + SKST, Ones) != 2) { Return (Zero - 107) } // ENOTCONN
         Local1 = XVWD (Arg1 + SKPR, Ones)
-        If (!Local1)
+        If (SKWX (Arg1))
         {
             If (!(Arg3 & 0x4000)) { SGQI (Arg0, 13, Zero, SGSN (Arg0)) }
             Return (Zero - 32) // EPIPE
@@ -7767,7 +8677,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Local5 = XVWD (Arg1 + SKRH, Ones)
         If (Local5 == XVWD (Arg1 + SKRT, Ones))
         {
-            If (!XVWD (Arg1 + SKPR, Ones)) { Return (Zero) } // EOF
+            If (SKEF (Arg1)) { Return (Zero) } // EOF
             If ((Arg3 & 0x40) || XVWD (Arg1 + SKFL, Ones)) { Return (Zero - 11) }
             Return (Ones)
         }
@@ -7835,14 +8745,27 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (!Arg3) { Return (Zero) }
         Local0 = Arg1
         Local1 = XVWD (Arg1 + SKPR, Ones)
+        Local2 = XVWD (Arg1 + STTY, Ones)
+        If (Local2 == 2 && !(Arg4 & One))
+        {
+            Local3 = STBG (Arg0, Arg1)
+            If (Local3) { Return (Local3) }
+        }
         If (Arg4 & One)
         {
-            If (!Local1)
+            If (SKWX (Arg1))
             {
                 If (!(Arg4 & 0x4000)) { SGQI (Arg0, 13, Zero, SGSN (Arg0)) }
                 Return (Zero - 32)
             }
             Local0 = Local1
+            If (Local2 == One)
+            {
+                // The master side writes terminal input.
+                Local3 = STIS (Arg0, Local1, Arg2, Arg3)
+                If (!Local3) { Return (One) }
+                Arg3 = Local3
+            }
         }
         Local2 = XVWD (Local0 + SKRH, Ones)
         Local3 = XVWD (Local0 + SKRT, Ones)
@@ -7855,7 +8778,10 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         }
         If (!Local4)
         {
-            If (!Local1) { Return (Zero) } // EOF
+            If (!(Arg4 & One))
+            {
+                If (SKEF (Arg1)) { Return (Zero) } // EOF
+            }
             If ((Arg4 & 0x40) || XVWD (Arg1 + SKFL, Ones)) { Return (Zero - 11) }
             Return (Ones)
         }
@@ -7928,11 +8854,47 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (!Local1) { Return (0x51) } // POLLHUP and readable EOF
         Local2 = Zero
         If (XVWD (Arg0 + SKRH, Ones) != XVWD (Arg0 + SKRT, Ones)) { Local2 = 0x41 }
-        If (((XVWD (Local1 + SKRT, Ones) - XVWD (Local1 + SKRH, Ones)) & SKMS) < SKMS)
+        If (SKEF (Arg0)) { Local2 |= 0x2041 } // POLLRDHUP: readable EOF
+        If (SKWX (Arg0)) { Local2 |= 0x104 } // A write fails at once with EPIPE.
+        ElseIf (((XVWD (Local1 + SKRT, Ones) - XVWD (Local1 + SKRH, Ones)) & SKMS) < SKMS)
         {
             Local2 |= 0x104
         }
+        If ((Local2 & 0x2000) && (XVWD (Arg0 + SKSD, Ones) & 2)) { Local2 |= 0x10 } // Both directions shut
         Return (Local2)
+    }
+
+    // Reading connected endpoint Arg0 with an empty ring reports EOF: the
+    // peer is gone or shut down writing, or Arg0 shut down reading.
+    Method (SKEF, 1, NotSerialized)
+    {
+        If (XVWD (Arg0 + SKSD, Ones) & One) { Return (One) }
+        Local0 = XVWD (Arg0 + SKPR, Ones)
+        If (!Local0) { Return (One) }
+        If (XVWD (Local0 + SKSD, Ones) & 2) { Return (One) }
+        Return (Zero)
+    }
+
+    // Writing from connected endpoint Arg0 fails with EPIPE: the peer is gone
+    // or shut down reading, or Arg0 shut down writing.
+    Method (SKWX, 1, NotSerialized)
+    {
+        If (XVWD (Arg0 + SKSD, Ones) & 2) { Return (One) }
+        Local0 = XVWD (Arg0 + SKPR, Ones)
+        If (!Local0) { Return (One) }
+        If (XVWD (Local0 + SKSD, Ones) & One) { Return (One) }
+        Return (Zero)
+    }
+
+    // shutdown(Arg0, how Arg1) on an AF_UNIX endpoint. Like Linux, an
+    // unconnected endpoint records it without an error.
+    Method (SKSH, 2, NotSerialized)
+    {
+        If (Arg1 > 2) { Return (Zero - 22) }
+        If (XVWD (Arg0 + SKPI, Ones)) { Return (Zero - 88) } // A pipe end
+        XSTQ (Arg0 + SKSD, XVWD (Arg0 + SKSD, Ones) | (Arg1 + One))
+        XWKA ()
+        Return (Zero)
     }
 
     Method (SKFC, 3, NotSerialized)
@@ -7941,7 +8903,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         If (Arg1 == 4) // F_SETFL
         {
             XSTQ (Arg0 + SKFL, Arg2 & 0x800)
-            SKCH = One
+            XWKA ()
             Return (Zero)
         }
         Return (Zero - 22)
@@ -8294,27 +9256,36 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // then recheck the poll and epoll waiters against everything marked.
     Method (SKNT, 0, NotSerialized)
     {
-        If (SKCH || SKCB)
+        If (XWKP () & One)
         {
             Local3 = XTSC ()
             Local0 = Zero // An untracked change: recheck everyone
             Local1 = Zero // Objects marked by SKCG
-            While (SKCH || SKCB)
+            While (XWKP () & One)
             {
-                Local2 = SKCB
-                If (SKCH)
+                Local2 = XWKT (One)
+                If (XWKT (Zero))
                 {
                     Local0 = One
                     Local2 = Ones
                 }
                 Local1 |= Local2
-                SKCH = Zero
-                SKCB = Zero
                 SKWK (Local2)
             }
             PWAK (Local0, Local1)
             Increment (SKNP)
             SKNC += XTSC () - Local3
+        }
+    }
+
+    // Put the tasks this CPU queued with XWKQ on the run queue.
+    Method (WKFL, 0, NotSerialized)
+    {
+        While (One)
+        {
+            Local0 = XWKD ()
+            If (!Local0) { Break }
+            SQAP (Local0)
         }
     }
 
@@ -8468,6 +9439,17 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // A standard signal that is already pending keeps its first siginfo.
     Method (SGQI, 4, NotSerialized)
     {
+        // Sending SIGCONT or SIGKILL continues a stopped process, even when
+        // SIGCONT is ignored; sending a stop signal discards a pending SIGCONT.
+        Local3 = XVWD (Arg0 + TSPR, Ones)
+        If (Local3)
+        {
+            If (Arg1 == 18 || Arg1 == 9) { JCCN (Local3) }
+            ElseIf (Arg1 >= 19 && Arg1 <= 22)
+            {
+                XSTQ (Arg0 + TSPE, XVWD (Arg0 + TSPE, Ones) & ~0x20000)
+            }
+        }
         If (SGIG (Arg0, Arg1)) { Return () }
         Local0 = One << (Arg1 - One)
         Local1 = XVWD (Arg0 + TSPE, Ones)
@@ -8545,7 +9527,11 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         ElseIf (SGDQ (Arg0, Zero)) {}
         ElseIf (SGDQ (Arg0, 3)) {}
         ElseIf (SGDQ (Arg0, 4)) {}
-        ElseIf (SGDQ (Arg0, One)) { Local2 = Zero }
+        ElseIf (SGDQ (Arg0, One))
+        {
+            Local2 = Zero
+            SLRM (Arg0)
+        }
         ElseIf (SGDQ (Arg0, 2)) { Local2 = Zero }
         Else { Return () }
         Local3 = XVWD (Arg0 + TSFR, Ones)
@@ -8564,25 +9550,40 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         SQAP (Arg0)
     }
 
+    // kill: a PID, the caller's group (0), every process but init and the
+    // caller (-1), or a group (below -1).
     Method (SGKL, 3, NotSerialized)
     {
         If (Arg2 > 64) { Return (Zero - 22) }
-        If (!Arg1 || Arg1 > 0x7FFFFFFF) { Return (Zero - 38) }
-        If (Arg2 == 19 || Arg2 == 20 || Arg2 == 21 || Arg2 == 22)
+        Local2 = XVWD (Arg0 + TSPR, Ones)
+        If (!Arg1) { Return (SGPG (Arg0, XVWD (Local2 + PRPG, Ones), Arg2, Zero, SGSN (Arg0))) }
+        If (Arg1 == 0xFFFFFFFF)
         {
-            Return (Zero - 38) // Job control
+            Local0 = PRHD
+            Local1 = Zero
+            While (Local0)
+            {
+                If (Local0 != Local2 && XVWD (Local0 + PRID, Ones) != One &&
+                    XVWD (Local0 + PRTK, Ones))
+                {
+                    Local1 = One
+                    SGPR (Arg0, Local0, Arg2, Zero, SGSN (Arg0))
+                }
+                Local0 = XVWD (Local0, Ones)
+            }
+            If (!Local1) { Return (Zero - 3) }
+            Return (Zero)
+        }
+        If (Arg1 > 0x7FFFFFFF)
+        {
+            Return (SGPG (Arg0, 0x100000000 - Arg1, Arg2, Zero, SGSN (Arg0)))
         }
         Local0 = PRHD
         While (Local0)
         {
             If (XVWD (Local0 + PRID, Ones) == Arg1)
             {
-                Local1 = TGLV (XVWD (Local0 + PRTK, Ones))
-                If (Local1 && Arg2)
-                {
-                    SGQI (Local1, Arg2, Zero, SGSN (Arg0)) // SI_USER
-                    If (Local1 != Arg0 && SGPN (Local1)) { SGWK (Local1) }
-                }
+                SGPR (Arg0, Local0, Arg2, Zero, SGSN (Arg0)) // SI_USER
                 Return (Zero)
             }
             Local0 = XVWD (Local0, Ones)
@@ -8621,7 +9622,24 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         XSTQ (Arg0 + TSPE, XVWD (Arg0 + TSPE, Ones) & ~Local2)
         If (SGIG (Arg0, Local1)) { Return (Zero) }
         Local3 = TGRL (Arg0) + TSAC + (Local1 - One) * 32
-        If (!XVWD (Local3, Ones)) { Return (Local1) }
+        If (!XVWD (Local3, Ones))
+        {
+            If (Local1 < 19 || Local1 > 22) { Return (Local1) }
+            // Default stop. Terminal stops are discarded in an orphaned group.
+            If (Local1 != 19)
+            {
+                Local4 = XVWD (Arg0 + TSPR, Ones)
+                If (JCOR (XVWD (Local4 + PRPG, Ones), XVWD (Local4 + PRSI, Ones))) { Return (Zero) }
+            }
+            // An interrupted call restarts after SIGCONT, as Linux's
+            // ERESTARTSYS without a handler.
+            If (Local7 && XVWD (Arg1 + 14 * 8, Ones) == Zero - 4)
+            {
+                XSTQ (Arg1 + 14 * 8, Local7 - One)
+                XSTQ (Arg1 + 15 * 8, XVWD (Arg1 + 15 * 8, Ones) - 2)
+            }
+            Return (0x100 | Local1)
+        }
         // SA_RESTART: back up over the two-byte syscall instruction.
         If (Local7 && (XVWD (Local3 + 8, Ones) & 0x10000000) &&
             XVWD (Arg1 + 14 * 8, Ones) == Zero - 4)
@@ -8633,6 +9651,8 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (Zero)
     }
 
+    Name (SGXL, 32) // Handled int3/ud2 exceptions still to log
+    Name (SGXF, Zero)
     // Turn the user exception saved below frame Arg1 into a forced signal,
     // as Linux does: if it is blocked or ignored, it is unblocked and its
     // default action applies.
@@ -8686,7 +9706,15 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             XSTQ (Local7, Zero)
             XSTQ (Arg0 + TSMA, XVWD (Arg0 + TSMA, Ones) & ~(One << (Local4 - One)))
         }
-        If (!XVWD (Local7, Ones))
+        // int3 and ud2 are deliberate crashes (Chromium's IMMEDIATE_CRASH);
+        // log their RIP even when a crash reporter handles the signal.
+        SGXF = !XVWD (Local7, Ones)
+        If (!SGXF && (Local0 == 3 || Local0 == 6) && SGXL)
+        {
+            Decrement (SGXL)
+            SGXF = One
+        }
+        If (SGXF)
         {
             PNUM ("Userspace exception vector=0x", Local0)
             PNUM (" RIP=0x", Local3)
@@ -8705,8 +9733,33 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // scripts/find-crash-code.py finds the library from these bytes.
     Method (UXCR, 2, NotSerialized)
     {
+        // TEMP churn debug: thread, registers and the code before RIP.
+        PNUM ("  tid=0x", XVWD (Arg0 + TSTD, Ones))
+        PUTS ("")
+        Local2 = XVWD (Arg0 + TSFR, Ones)
+        Local3 = Zero
+        While (Local3 < 20)
+        {
+            PNUM ("  f=0x", XVWD (Local2 + Local3 * 8, Ones))
+            Local3++
+        }
+        PUTS ("")
         Local0 = UREC (Arg0, Arg1)
         If (!Local0) { Return () }
+        NSYP ("  pre=")
+        Local1 = Arg1 - 48
+        While (Local1 < Arg1)
+        {
+            Local3 = UPHY (Arg0, Local1, Zero)
+            If (Local3)
+            {
+                Local3 = XBYT (Local3)
+                SPUT (DerefOf (Index (HEXD, Local3 >> 4)))
+                SPUT (DerefOf (Index (HEXD, Local3 & 15)))
+            }
+            Local1++
+        }
+        PUTS ("")
         PNUM ("  range=0x", XVWD (Local0 + 8, Ones))
         PNUM (" end=0x", XVWD (Local0 + 16, Ones))
         PUTS ("")
@@ -9250,10 +10303,6 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     Method (SGTK, 4, NotSerialized)
     {
         If (Arg2 > 64 || !Arg1 || Arg1 > 0x7FFFFFFF) { Return (Zero - 22) }
-        If (Arg2 == 19 || Arg2 == 20 || Arg2 == 21 || Arg2 == 22)
-        {
-            Return (Zero - 38) // Job control
-        }
         Local0 = TFND (Arg1)
         If (!Local0) { Return (Zero - 3) }
         If (Arg3 != Ones && XVWD (XVWD (Local0 + TSPR, Ones) + PRID, Ones) != Arg3)
@@ -9268,6 +10317,33 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Return (Zero)
     }
 
+    // rt_sigqueueinfo (Arg2 Ones) and rt_tgsigqueueinfo: queue signal Arg3
+    // with the caller's siginfo at Arg4 for thread Arg1 of thread group Arg2.
+    // Like Linux, only a process signalling itself may forge a non-negative
+    // si_code or SI_TKILL; crashpad re-raises crash signals this way.
+    Name (SGQB, Buffer (32) {})
+    Method (SGTQ, 5, NotSerialized)
+    {
+        If (Arg3 > 64 || !Arg1 || Arg1 > 0x7FFFFFFF) { Return (Zero - 22) }
+        If (!UCPY (Arg0, XADR (SGQB), Arg4, 32)) { Return (Zero - 14) }
+        Local0 = TFND (Arg1)
+        If (!Local0) { Return (Zero - 3) }
+        Local1 = XVWD (XVWD (Local0 + TSPR, Ones) + PRID, Ones)
+        If (Arg2 != Ones && Local1 != Arg2) { Return (Zero - 3) }
+        Local2 = XVWD (XADR (SGQB) + 8, Ones) & 0xFFFFFFFF // si_code
+        If (Local1 != (XVWD (XVWD (Arg0 + TSPR, Ones) + PRID, Ones)))
+        {
+            If (!(Local2 & 0x80000000) || Local2 == 0xFFFFFFFA) { Return (Zero - 1) }
+        }
+        If (Arg3)
+        {
+            SGQI (Local0, Arg3, Local2 | ((XVWD (XADR (SGQB) + 24, Ones) & 0xFFFFFFFF) << 32),
+                XVWD (XADR (SGQB) + 16, Ones))
+            If (Local0 != Arg0 && SGPN (Local0)) { SGWK (Local0) }
+        }
+        Return (Zero)
+    }
+
     // Syscall gap logger (FIREFOX_PORT.md P1). Every unsupported syscall,
     // or rejected ioctl/fcntl/prctl/socket/sockopt sub-code, is printed to
     // the serial port once per (process name, number, sub-code). Set NSYL to
@@ -9276,7 +10352,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
     // Diagnostics: with NSYV One, log every failing syscall (except EAGAIN,
     // EINTR, ETIMEDOUT, EINPROGRESS) once per (process, number, second
     // argument, errno), not only unsupported ones.
-    Name (NSYV, One) // TEMP: tracing Claude Code startup
+    Name (NSYV, Zero)
     Name (NSYT, Buffer (8192) {}) // 1024 hashed keys, open addressing
 
     Method (NSYD, 1, NotSerialized)
@@ -9409,7 +10485,9 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         Local6 = XADR (NSYT)
         Local1 = (Local0 ^ (Local0 >> 20)) & 1023
         Local2 = Zero
-        While (Local2 < 1024)
+        // At most 32 probes: once the table fills, a full scan per failing
+        // syscall (under the scheduler lock) would cost 1024 iterations.
+        While (Local2 < 32)
         {
             Local3 = XVWD (Local6 + Local1 * 8, Ones)
             If (Local3 == Local0) { Return (Zero) }
@@ -9421,6 +10499,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             Local1 = (Local1 + 1) & 1023
             Increment (Local2)
         }
+        If (Local2 >= 32) { Return (Zero) } // Table crowded: stop logging new keys
 
         NSYP ("nosys: ")
         If (Local5)
@@ -9598,6 +10677,18 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         ElseIf (Local1 == 9)
         {
             Local3 = SYMM (Arg0, Local0)
+            If (Local3 == Zero - 22 && SYMV)
+            {
+                // Diagnostics: the gap logger keys on the length only.
+                Decrement (SYMV)
+                PNUM ("mmap EINVAL addr=0x", XVWD (Local0 + 8 * 8, Ones))
+                PNUM (" len=0x", XVWD (Local0 + 9 * 8, Ones))
+                PNUM (" prot=0x", XVWD (Local0 + 12 * 8, Ones))
+                PNUM (" flags=0x", XVWD (Local0 + 5 * 8, Ones))
+                PNUM (" fd=0x", XVWD (Local0 + 7 * 8, Ones))
+                PNUM (" off=0x", XVWD (Local0 + 6 * 8, Ones))
+                PUTS ("")
+            }
         }
         ElseIf (Local1 == 10) // mprotect
         {
@@ -9723,12 +10814,15 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             Local3 = VSLK (Arg0, XVWD (Local0 + 9 * 8, Ones), Local2,
                 XVWD (Local0 + 12 * 8, Ones))
         }
-        ElseIf (Local1 == 86 || Local1 == 265) // link, linkat
+        ElseIf (Local1 == 86) // link
         {
-            // The ext4 writer has no hard links. EPERM is what Linux returns
-            // for a filesystem without them, and callers fall back on it
-            // (fontconfig's cache lock retries with mkdir).
-            Local3 = Zero - One // EPERM
+            Local3 = VLNK (Arg0, 0xFFFFFF9C, Local2, 0xFFFFFF9C, XVWD (Local0 + 9 * 8, Ones), Zero)
+        }
+        ElseIf (Local1 == 265) // linkat
+        {
+            Local3 = VLNK (Arg0, Local2, XVWD (Local0 + 9 * 8, Ones),
+                XVWD (Local0 + 12 * 8, Ones), XVWD (Local0 + 5 * 8, Ones),
+                XVWD (Local0 + 7 * 8, Ones) & 0xFFFFFFFF)
         }
         ElseIf (Local1 == 221) // fadvise64: advice only, nothing to do
         {
@@ -10055,6 +11149,10 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         {
             Local3 = VCHD (Arg0, Local2)
         }
+        ElseIf (Local1 == 81) // fchdir
+        {
+            Local3 = VFCD (Arg0, Local2)
+        }
         ElseIf (Local1 == 137 || Local1 == 138) // statfs, fstatfs
         {
             Local3 = SYFT (Arg0, Local2, XVWD (Local0 + 9 * 8, Ones), Local1 == 138)
@@ -10169,13 +11267,23 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             Local3 = SGTK (Arg0, XVWD (Local0 + 9 * 8, Ones) & 0xFFFFFFFF,
                 XVWD (Local0 + 12 * 8, Ones) & 0xFFFFFFFF, Local2 & 0xFFFFFFFF)
         }
+        ElseIf (Local1 == 129) // rt_sigqueueinfo
+        {
+            Local3 = SGTQ (Arg0, Local2 & 0xFFFFFFFF, Ones,
+                XVWD (Local0 + 9 * 8, Ones) & 0xFFFFFFFF, XVWD (Local0 + 12 * 8, Ones))
+        }
+        ElseIf (Local1 == 297) // rt_tgsigqueueinfo
+        {
+            Local3 = SGTQ (Arg0, XVWD (Local0 + 9 * 8, Ones) & 0xFFFFFFFF, Local2 & 0xFFFFFFFF,
+                XVWD (Local0 + 12 * 8, Ones) & 0xFFFFFFFF, XVWD (Local0 + 5 * 8, Ones))
+        }
         ElseIf (Local1 == 157) // prctl
         {
             Local3 = SYPC (Arg0, Local2, XVWD (Local0 + 9 * 8, Ones))
         }
         ElseIf (Local1 == 102 || Local1 == 104 || Local1 == 107 || Local1 == 108)
         {
-            Local3 = Zero // uid, gid, effective uid and effective gid
+            Local3 = UEID (Arg0) // uid, gid, effective uid and effective gid
         }
         ElseIf (Local1 == 99) // sysinfo
         {
@@ -10185,6 +11293,20 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         {
             Local3 = SYAF (Arg0, Local2 & 0xFFFFFFFF, XVWD (Local0 + 9 * 8, Ones),
                 XVWD (Local0 + 12 * 8, Ones))
+        }
+        ElseIf (Local1 == 109) // setpgid
+        {
+            Local3 = JCSG (Arg0, Local2 & 0xFFFFFFFF, XVWD (Local0 + 9 * 8, Ones) & 0xFFFFFFFF)
+        }
+        ElseIf (Local1 == 112) // setsid
+        {
+            Local3 = JCSS (Arg0)
+        }
+        ElseIf (Local1 == 111 || Local1 == 121 || Local1 == 124) // getpgrp, getpgid, getsid
+        {
+            Local4 = Zero
+            If (Local1 != 111) { Local4 = Local2 & 0xFFFFFFFF }
+            Local3 = JCGG (Arg0, Local4, Local1 == 124)
         }
         ElseIf (Local1 == 110) // getppid
         {
@@ -10261,6 +11383,27 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
         {
             Local3 = SYUT (Arg0, 0xFFFFFF9C, Local2, Zero)
             If (!Local2) { Local3 = Zero - 14 }
+        }
+        // chown, lchown, fchown, fchownat: ownership is not stored and every
+        // file belongs to root (stat reports UID and GID 0), so like
+        // utimensat they succeed once the target exists. apk sets the owner
+        // of every file it installs.
+        ElseIf (Local1 == 92 || Local1 == 94) // chown, lchown
+        {
+            Local4 = Zero
+            If (Local1 == 94) { Local4 = 0x100 } // AT_SYMLINK_NOFOLLOW
+            Local3 = SYUT (Arg0, 0xFFFFFF9C, Local2, Local4)
+            If (!Local2) { Local3 = Zero - 14 }
+        }
+        ElseIf (Local1 == 93) // fchown
+        {
+            Local3 = SYUT (Arg0, Local2 & 0xFFFFFFFF, Zero, Zero)
+        }
+        ElseIf (Local1 == 260) // fchownat
+        {
+            Local3 = SYUT (Arg0, Local2 & 0xFFFFFFFF, XVWD (Local0 + 9 * 8, Ones),
+                XVWD (Local0 + 7 * 8, Ones) & 0xFFFFFFFF)
+            If (!XVWD (Local0 + 9 * 8, Ones)) { Local3 = Zero - 14 }
         }
         ElseIf (Local1 == 269) // faccessat
         {
@@ -10460,6 +11603,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
 
     Method (SSTP, 0, NotSerialized)
     {
+        WKFL ()
         DKNT ()
         SKNT ()
         Local0 = SQHD
@@ -10497,7 +11641,13 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                     PREX (Local0, Zero, Zero)
                     Return (Zero)
                 }
+                If (JCPK (Local0)) { Return (Zero) } // Parked until SIGCONT
                 Local5 = SGDL (Local0, Local3)
+                If (Local5 > 0xFF)
+                {
+                    JCSP (Local0, Local5 & 0xFF)
+                    Return (Zero)
+                }
                 If (Local5)
                 {
                     PREX (Local0, Local5, One)
@@ -10526,7 +11676,51 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 XMSR (0xC0000100, Zero)
                 XMSR (0xC0000102, Zero) // Unconditional: the run may have cleared TSGS.
             }
+            // Demand faults on lazy anonymous ranges are resolved without
+            // the scheduler lock (UFFT) and the task runs again at once.
+            // Only integers are live here. Anything else, a killed task, a
+            // deliverable signal or a pending collection (XUEN fails) takes
+            // the locked path below.
+            // Kernel mappings need no UKRN: the frame and the entry path's
+            // stack were mapped when this run started.
+            // Per-task syscalls (SYUL) are completed the same way.
+            While (Zero && Local4 && (Local1 == PFEV || Local1 == SYEV))
+            {
+                If (Local1 == PFEV) { XZFL () }
+                If (XVWD (Local0 + TSKX, Ones)) { Break }
+                If (SGPN (Local0)) { Break } // deliver it on the locked path
+                If (!XUEN ()) { Break } // separate test: || evaluates both sides
+                If (Local1 == PFEV)
+                {
+                    XSBL (MMLK)
+                    Local5 = UFFT (Local0, XVWD (XVWD (Local0 + TSFR, Ones) - 8, Ones))
+                    XSBU (MMLK)
+                }
+                Else
+                {
+                    Local5 = SYUL (Local0)
+                }
+                XULV ()
+                If (!Local5) { Break }
+                XFFC (Local1 == SYEV)
+                Local3 = XVWD (Local0 + TSFR, Ones)
+                XMSR (0xC0000100, XVWD (Local0 + TSFS, Ones))
+                If (XVWD (Local0 + TSGS, Ones)) { XMSR (0xC0000102, XVWD (Local0 + TSGS, Ones)) }
+                Local1 = XRUN (Local3, Local0 + TSFR, Local2, Local4, Local0 + TSFX)
+                Local7 = XTSC ()
+                XMSR (0xC0000100, Zero)
+                XMSR (0xC0000102, Zero)
+            }
+            // Zero pages for this fault's demand paging and fault-around
+            // before retaking the lock (native, integers only).
+            If (Local1 == PFEV) { XZFL () }
             XSLK ()
+            // Wakeups requested without the lock (XWKA, XWKB, XWKQ).
+            If (XWKP ())
+            {
+                WKFL ()
+                SKNT ()
+            }
             If (KPRF && Local4)
             {
                 Increment (KPLN)
@@ -10552,7 +11746,9 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
             {
                 // CR2 is stored just below the saved frame for this event.
                 Local6 = XTSC ()
+                UFCX = One
                 Local5 = UFLT (Local0, XVWD (XVWD (Local0 + TSFR, Ones) - 8, Ones))
+                UFCX = Zero
                 If (KPRF)
                 {
                     Increment (KPFN)
@@ -10561,6 +11757,14 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                     KPDM ()
                 }
                 If (Local5) { Continue }
+                If (UFPK)
+                {
+                    // A lazy file page is being read: wait on the disk, then
+                    // the faulting instruction runs again.
+                    UFPK = Zero
+                    DKBK (Local0)
+                    Return (Zero)
+                }
             }
             If (Local4 && (Local1 == UFEV || Local1 == PFEV))
             {
@@ -10580,6 +11784,7 @@ DefinitionBlock ("", "DSDT", 2, "AMLAOT", "ACPIKRNL", 1)
                 Local5 = SYSC (Local0)
                 If (KPRF)
                 {
+                    If (Local7 == 9 && Local5 != 2) { KPMM (Local0, XTSC () - Local6) } // TEMP
                     KPSY (Local7, XTSC () - Local6)
                     If (Local5 != 2) { KPTH (Local0, 16, XTSC () - Local6) }
                     KPDM ()

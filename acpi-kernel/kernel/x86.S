@@ -494,6 +494,38 @@ acpi_syscall_entry:
 .Ltlb_return:
     iretq
 
+/* Livepatch rendezvous IPI: same frame handling as the TLB shootdown. */
+.Lrendezvous:
+    testb $3, 8(%rsp)
+    jz .Lrendezvous_kernel_gs
+    swapgs
+.Lrendezvous_kernel_gs:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    cld
+    call acpi_rendezvous_interrupt
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    testb $3, 8(%rsp)
+    jz .Lrendezvous_return
+    swapgs
+.Lrendezvous_return:
+    iretq
+
 .Lexit_interrupt:
     cmpq $0, %gs:CPU_SCHEDULER_STACK
     jne .Lresume_exit
@@ -548,6 +580,8 @@ acpi_vector_entries:
         jmp .Lexit_interrupt
     .elseif vector == 0x26
         jmp .Ltlb_shootdown
+    .elseif vector == 0xf1
+        jmp .Lrendezvous
     .elseif vector == 14
         jmp .Lpage_fault
     .elseif vector == 8

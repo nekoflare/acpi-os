@@ -4,6 +4,7 @@ ENTRY(_start)
 PHDRS {
     requests PT_LOAD FLAGS(6);
     text PT_LOAD FLAGS(5);
+    patch PT_LOAD FLAGS(5);
     rodata PT_LOAD FLAGS(4);
     data PT_LOAD FLAGS(6);
 }
@@ -19,8 +20,29 @@ SECTIONS {
     . = ALIGN(CONSTANT(MAXPAGESIZE));
     .text : { __kernel_text_start = .; *(.text .text.*) __kernel_text_end = .; } :text
 
+    /* LIVEPATCH=1 only: patch images land here (kernel/livepatch.S). The
+       section is empty otherwise, and lld then drops it and its segment. */
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    .livepatch (NOLOAD) : {
+        __livepatch_arena_start = .;
+        KEEP(*(.livepatch_arena))
+        __livepatch_arena_end = .;
+    } :patch
+
     . = ALIGN(CONSTANT(MAXPAGESIZE));
     .rodata : { *(.rodata .rodata.*) } :rodata
+    /* LIVEPATCH=1 only: the entry address of every patchable method, and
+       the GNU build ID (--build-id) that patches must match. */
+    .patchable_entries : {
+        __patchable_entries_start = .;
+        KEEP(*(__patchable_function_entries))
+        __patchable_entries_end = .;
+    } :rodata
+    .note.gnu.build-id : {
+        __kernel_build_id = .;
+        KEEP(*(.note.gnu.build-id))
+        __kernel_build_id_end = .;
+    } :rodata
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
     .data : { *(.data .data.*) } :data

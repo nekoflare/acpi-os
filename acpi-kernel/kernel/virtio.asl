@@ -35,9 +35,9 @@
         Local0 = Arg0 * PGSZ
         Local3 = Zero
         Local4 = One
-        While (PEND - PNXT < Local0)
+        While (XPBM (Zero, Zero) < Local0)
         {
-            Local2 = PALC ()
+            Local2 = XPBM (One, Zero)
             If (!Local2)
             {
                 Local4 = Zero
@@ -48,11 +48,9 @@
             Local3 = Local2
         }
         Local1 = Zero
-        If (Local4 && !(PNXT >> 44))
+        If (Local4)
         {
-            Local1 = PNXT
-            PNXT += Local0
-            PUSE += Arg0
+            Local1 = XPBM (Arg0, 0x100000000000)
         }
         While (Local3)
         {

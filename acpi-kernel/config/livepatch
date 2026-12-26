@@ -1,0 +1,6 @@
+#!/bin/sh
+# The livepatch tool (LIVEPATCH.md §4). python3 runs it with -c: given a file
+# path, the guest's python3 takes the regular file for a terminal and reads it
+# as interactive input.
+lib=${LIVEPATCH_LIB:-/usr/lib/livepatch}
+exec python3 -c 'import sys; sys.argv[0] = "livepatch"; path = sys.argv.pop(1); exec(compile(open(path).read(), path, "exec"))' "$lib/livepatch.py" "$@"

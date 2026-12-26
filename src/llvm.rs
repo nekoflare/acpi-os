@@ -3,8 +3,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::aml::{
-    AbsolutePath, Declaration, Expression, FieldBacking, IntegerLiteral, IntegerWidth, Literal,
-    Method, NamedValue, Operator, Statement, StatementKind, Table,
+    AbsolutePath, Declaration, Expression, FieldBacking, FieldUnit, IntegerLiteral, IntegerWidth,
+    Literal, Method, NamedValue, Operator, Statement, StatementKind, Table,
 };
 use crate::intrinsics::{self, AtomicOp, Intrinsic, Manifest, Width};
 use crate::ir::{self, Block, Builder, Context, Module, Type, Value};
@@ -30,21 +30,55 @@ const INVALID_ARGUMENT: u32 = 3;
 /// as success or, when they need the value, as `AML_NO_RETURN`.
 const FELL_THROUGH: u32 = 0x7fff_ffff;
 
-fn slot_names(table: &Table, dynamic: bool) -> impl Iterator<Item = &AbsolutePath> {
-    use std::slice::from_ref;
+/// What occupies a context slot, as recorded in the livepatch layout.
+enum SlotKind<'a> {
+    Name,
+    Mutex(u8),
+    Event,
+    BufferField,
+    Region(u8),
+    Alias,
+    Unit(&'a FieldBacking, &'a FieldUnit),
+}
+
+/// The names that own context slots, in slot order, with what they hold.
+fn slot_entries(
+    table: &Table,
+    dynamic: bool,
+) -> impl Iterator<Item = (&AbsolutePath, SlotKind<'_>)> {
     table.declarations.iter().flat_map(move |declaration| {
-        let (name, units) = match declaration {
-            Declaration::Name(name) => (from_ref(&name.name), &[][..]),
-            Declaration::Event { name, .. }
-            | Declaration::Mutex { name, .. }
-            | Declaration::Field(Expression::CreateField { name, .. }) => (from_ref(name), &[][..]),
-            Declaration::Region(region) => (from_ref(&region.name), &[][..]),
-            Declaration::Alias { name, .. } if dynamic => (from_ref(name), &[][..]),
-            Declaration::RegionFields(fields) => (&[][..], fields.units.as_slice()),
-            _ => (&[][..], &[][..]),
+        let (named, backing, units) = match declaration {
+            Declaration::Name(name) => (Some((&name.name, SlotKind::Name)), None, &[][..]),
+            Declaration::Event { name, .. } => (Some((name, SlotKind::Event)), None, &[][..]),
+            Declaration::Mutex { name, level, .. } => {
+                (Some((name, SlotKind::Mutex(*level))), None, &[][..])
+            }
+            Declaration::Field(Expression::CreateField { name, .. }) => {
+                (Some((name, SlotKind::BufferField)), None, &[][..])
+            }
+            Declaration::Region(region) => (
+                Some((&region.name, SlotKind::Region(region.space))),
+                None,
+                &[][..],
+            ),
+            Declaration::Alias { name, .. } if dynamic => {
+                (Some((name, SlotKind::Alias)), None, &[][..])
+            }
+            Declaration::RegionFields(fields) => {
+                (None, Some(&fields.backing), fields.units.as_slice())
+            }
+            _ => (None, None, &[][..]),
         };
-        name.iter().chain(units.iter().map(|unit| &unit.name))
+        named.into_iter().chain(
+            units
+                .iter()
+                .map(move |unit| (&unit.name, SlotKind::Unit(backing.unwrap(), unit))),
+        )
     })
+}
+
+fn slot_names(table: &Table, dynamic: bool) -> impl Iterator<Item = &AbsolutePath> {
+    slot_entries(table, dynamic).map(|(name, _)| name)
 }
 
 struct AliasBinding {
@@ -58,6 +92,8 @@ struct Bindings {
     aliases: HashMap<AbsolutePath, AliasBinding>,
     namespace_states: HashMap<AbsolutePath, usize>,
     freestanding: bool,
+    /// Method entries stay replaceable at run time (see `PATCH_EXCLUDED`).
+    patchable: bool,
     breakpoint_handler: bool,
     intrinsics: Manifest,
 }
@@ -342,7 +378,13 @@ impl<'c> Codegen<'c> {
     }
 }
 
+/// Methods that never become livepatch targets: `KERN` is the boot entry
+/// and never returns, and `SSTP` is the scheduler loop, which a CPU never
+/// leaves, so a redirected entry would not take effect.
+const PATCH_EXCLUDED: [&str; 2] = ["KERN", "SSTP"];
+
 /// Builds the IR module for `tables`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn emit<'c>(
     llvm: &'c Context,
     tables: &[Table],
@@ -351,6 +393,37 @@ pub fn emit<'c>(
     freestanding: bool,
     intrinsics: Manifest,
 ) -> Result<Module<'c>, String> {
+    emit_with_layout(
+        llvm,
+        tables,
+        width,
+        static_count,
+        freestanding,
+        false,
+        intrinsics,
+    )
+    .map(|(module, _)| module)
+}
+
+/// Builds the IR module for `tables` and describes its context layout.
+///
+/// With `patchable`, every method implementation outside `PATCH_EXCLUDED`
+/// keeps `weak` linkage, so the optimizer neither inlines it nor derives
+/// facts from its body, and starts with a single 5-byte NOP that a
+/// livepatch can replace with a `jmp rel32` to a new body.
+///
+/// The layout lists each context slot and each method's calling
+/// convention. A livepatch is only compatible with a running kernel whose
+/// layout matches the patched tree's.
+pub fn emit_with_layout<'c>(
+    llvm: &'c Context,
+    tables: &[Table],
+    width: IntegerWidth,
+    static_count: usize,
+    freestanding: bool,
+    patchable: bool,
+    intrinsics: Manifest,
+) -> Result<(Module<'c>, String), String> {
     let os_name = AbsolutePath::predefined_os();
     let slots: HashMap<_, _> = std::iter::once(&os_name)
         .chain(
@@ -424,6 +497,7 @@ pub fn emit<'c>(
         aliases,
         namespace_states,
         freestanding,
+        patchable,
         breakpoint_handler,
         intrinsics,
     };
@@ -463,6 +537,11 @@ pub fn emit<'c>(
             i32,
             i8,
             llvm.struct_type(&[ptr.array(9), i64]),
+            ptr,
+            // The namespace: every context forked from this one shares the
+            // creator's inline slot array through this pointer.
+            ptr,
+            // The allocation list head this context's last collection left.
             ptr,
             value.array(count as u64),
         ],
@@ -549,7 +628,100 @@ pub fn emit<'c>(
         emit_breakpoint_bridge(&cg)?;
     }
     cg.module.verify()?;
-    Ok(cg.module)
+    let layout = describe_layout(&cg, tables, static_count, count);
+    Ok((cg.module, layout))
+}
+
+/// The livepatch layout: one line per context slot and per method.
+fn describe_layout(
+    cg: &Codegen<'_>,
+    tables: &[Table],
+    static_count: usize,
+    count: usize,
+) -> String {
+    use std::fmt::Write;
+    let facts = &cg.facts;
+    let mut out = String::new();
+    let _ = writeln!(out, "amlaot-layout 1");
+    let _ = writeln!(
+        out,
+        "context slots={count} named={} static={} tables={}",
+        cg.bindings.slots.len(),
+        cg.bindings.static_slots,
+        tables.len() - static_count,
+    );
+    let os_name = AbsolutePath::predefined_os();
+    let entries = std::iter::once((&os_name, SlotKind::Name)).chain(
+        tables
+            .iter()
+            .enumerate()
+            .flat_map(|(index, table)| slot_entries(table, index >= static_count)),
+    );
+    for (index, (name, kind)) in entries.enumerate() {
+        let _ = write!(out, "slot {index} {name} ");
+        let _ = match kind {
+            SlotKind::Name => write!(out, "name"),
+            SlotKind::Mutex(level) => write!(out, "mutex level={level}"),
+            SlotKind::Event => write!(out, "event"),
+            SlotKind::BufferField => write!(out, "buffer-field"),
+            SlotKind::Region(space) => write!(out, "region space={space:#04x}"),
+            SlotKind::Alias => write!(out, "alias"),
+            SlotKind::Unit(backing, unit) => {
+                let _ = write!(
+                    out,
+                    "unit start={} bits={} flags={:#04x} ",
+                    unit.start, unit.bits, unit.flags
+                );
+                match backing {
+                    FieldBacking::Region(region) => write!(out, "region={region}"),
+                    FieldBacking::Bank(region, bank, _) => {
+                        write!(out, "bank={region},{bank}")
+                    }
+                    FieldBacking::Index(index, data) => write!(out, "index={index},{data}"),
+                }
+            }
+        };
+        if facts.integer_name(name) {
+            out.push_str(" int");
+        }
+        if facts.static_integer(name) {
+            out.push_str(" static-int");
+        }
+        if cg.bindings.slots.get(name) != Some(&index) {
+            // A later declaration of the same name took over the binding.
+            out.push_str(" shadowed");
+        }
+        out.push('\n');
+    }
+    for table in tables {
+        for declaration in &table.declarations {
+            let Declaration::Method(method) = declaration else {
+                continue;
+            };
+            let suffix = method.name.llvm_suffix();
+            let symbol = format!("aml.impl.{suffix}");
+            let Ok(signature) = cg.signature(&symbol) else {
+                continue;
+            };
+            let patchable = cg.bindings.patchable && !PATCH_EXCLUDED.contains(&suffix.as_str());
+            let _ = writeln!(
+                out,
+                "method {} symbol={symbol} args={} scalar={:#04x} returns={} falls-through={} flags={:#04x} patchable={}",
+                method.name,
+                signature.arg_count,
+                signature.scalar_args,
+                if signature.returns_integer {
+                    "integer"
+                } else {
+                    "value"
+                },
+                u8::from(signature.falls_through),
+                method.flags,
+                u8::from(patchable),
+            );
+        }
+    }
+    out
 }
 
 fn emit_dynamic_tables(
@@ -656,6 +828,8 @@ fn emit_context_functions(cg: &Codegen<'_>, count: usize, static_slots: usize) {
     let field = |index: u32| b.gep(t.context, ctx, &[llvm.i32(0), llvm.i32(index)]);
     b.store(llvm.i64(cg.width.bits() as u64 / 8), field(3));
     b.store(llvm.i64(count as u64), field(4));
+    let storage = b.gep(t.context, ctx, &[llvm.i32(0), llvm.i32(11), llvm.i64(0)]);
+    b.store(storage, field(9));
     for index in 0..cg.bindings.slots.len() {
         let tag = if index < static_slots {
             UNINITIALIZED_TYPE
@@ -665,7 +839,7 @@ fn emit_context_functions(cg: &Codegen<'_>, count: usize, static_slots: usize) {
         let slot = b.gep(
             t.context,
             ctx,
-            &[llvm.i32(0), llvm.i32(9), llvm.i64(index as u64)],
+            &[llvm.i32(0), llvm.i32(11), llvm.i64(index as u64)],
         );
         b.store(cg.value_constant(0, llvm.null(), tag), slot);
     }
@@ -899,7 +1073,14 @@ fn emit_method(
     let allocates = emitter.allocates;
     let acquires_mutex = emitter.acquires_mutex;
     emitter.finish()?;
-    implementation.set_linkage(ir::INTERNAL);
+    if cg.bindings.patchable && !PATCH_EXCLUDED.contains(&name.as_str()) {
+        implementation.set_linkage(ir::WEAK);
+        implementation.add_function_attribute(llvm, "noinline", None);
+        implementation.add_function_attribute(llvm, "patchable-function-entry", Some("5"));
+        implementation.set_alignment(16);
+    } else {
+        implementation.set_linkage(ir::INTERNAL);
+    }
 
     let b = llvm.builder();
     fn forward(function: Value<'_>, count: usize) -> Vec<Value<'_>> {
@@ -1284,6 +1465,8 @@ struct MethodEmitter<'a, 'c> {
     /// The method cannot run during static initialization, so every proven
     /// named integer already holds an integer and needs no readiness check.
     names_ready: bool,
+    /// The namespace slot array, loaded once in the entry block on first use.
+    slots: Option<Value<'c>>,
 }
 
 impl<'a, 'c> MethodEmitter<'a, 'c> {
@@ -1360,6 +1543,7 @@ impl<'a, 'c> MethodEmitter<'a, 'c> {
             allocates: false,
             acquires_mutex: false,
             names_ready: false,
+            slots: None,
         }
     }
 
@@ -3011,11 +3195,25 @@ impl<'a, 'c> MethodEmitter<'a, 'c> {
             return address;
         }
         let llvm = self.llvm();
-        self.b.gep(
-            self.cg.types.context,
-            self.ctx,
-            &[llvm.i32(0), llvm.i32(9), llvm.i64(index as u64)],
-        )
+        let slots = self.slots_base();
+        self.b.gep(self.cg.types.value, slots, &[llvm.i64(index as u64)])
+    }
+
+    /// The shared namespace slot array. Contexts forked for other CPUs keep
+    /// their own execution state but point here at the creator's slots. The
+    /// pointer never changes, so one load in the entry block serves the call.
+    fn slots_base(&mut self) -> Value<'c> {
+        if let Some(slots) = self.slots {
+            return slots;
+        }
+        let llvm = self.llvm();
+        let t = self.cg.types;
+        let field = self
+            .entry_builder
+            .gep(t.context, self.ctx, &[llvm.i32(0), llvm.i32(9)]);
+        let slots = self.entry_builder.load(t.ptr, field);
+        self.slots = Some(slots);
+        slots
     }
 
     fn named_object_address(&mut self, name: &AbsolutePath) -> Value<'c> {
@@ -3305,6 +3503,52 @@ pub(crate) mod tests {
                 line.contains("@aml_object_op(") && line.contains(&format!("i32 {op}, ptr"))
             })
             .count()
+    }
+
+    #[test]
+    fn patchable_methods_stay_weak_and_the_layout_lists_them() {
+        let mut declarations = vec![0x08, b'C', b'N', b'T', b'_', 0x0a, 5]; // Name (CNT_, 5)
+        declarations.extend(method(b"TEST", 1, &[0xa4, 0x68])); // Return (Arg0)
+        declarations.extend(method(b"KERN", 0, &[0xa4, 0x01])); // Return (One)
+        let table = table(&declarations);
+        let width = table.integer_width();
+        let context = Context::new();
+        let (module, layout) = emit_with_layout(
+            &context,
+            &[table],
+            width,
+            1,
+            true,
+            true,
+            Manifest::default(),
+        )
+        .unwrap();
+        let ir = module.print();
+
+        let test = &ir[ir.find("@aml.impl.TEST(").unwrap()..];
+        let header = &ir[ir[..ir.len() - test.len()].rfind("define").unwrap()..];
+        let header = &header[..header.find('\n').unwrap()];
+        assert!(header.starts_with("define weak "), "{header}");
+        assert!(header.contains("align 16"), "{header}");
+        assert!(ir.contains("\"patchable-function-entry\"=\"5\""));
+        assert!(ir.contains("define internal { i32, i64 } @aml.impl.KERN("));
+
+        let lines: Vec<_> = layout.lines().collect();
+        assert_eq!(lines[0], "amlaot-layout 1");
+        assert!(
+            lines.contains(&"slot 1 \\CNT_ name int static-int"),
+            "{layout}"
+        );
+        let method = |name: &str| {
+            lines
+                .iter()
+                .find(|line| line.starts_with(&format!("method \\{name} ")))
+                .unwrap()
+                .to_string()
+        };
+        assert!(method("TEST").contains("args=1 scalar=0x01 returns=integer"));
+        assert!(method("TEST").ends_with("patchable=1"));
+        assert!(method("KERN").ends_with("patchable=0"));
     }
 
     #[test]

@@ -249,8 +249,9 @@
         Return (EXFL (Local2, Arg3))
     }
 
-    // Populate a symlink node with its target. Targets of up to 60 bytes
-    // live in i_block; longer targets use the regular block mapping.
+    // Populate a symlink node with its target. Fast targets live in i_block
+    // and own no blocks; others use the regular block mapping. Older guests
+    // wrote 60-byte targets inline, so i_blocks decides, not the size alone.
     Method (EXSL, 2, NotSerialized)
     {
         Local0 = EXIR (Arg1)
@@ -271,7 +272,7 @@
         Local3 = (Local1 + PGSZ - One) & ~(PGSZ - One)
         Local4 = VALL (Local3, Local2)
         If (!Local4) { Return (Zero) }
-        If (Local1 <= 60) { XMOV (Local4, Local0 + 40, Local1) }
+        If (Local1 <= 60 && !ELWD (Local0, 28, 4)) { XMOV (Local4, Local0 + 40, Local1) }
         ElseIf (!EXLD (Local0, Local4, Local1))
         {
             VUNM (Local4, Local3)

@@ -21,9 +21,15 @@
  #include <unistd.h>
  #include <wchar.h>
  
-@@ -227 +229 @@
+@@ -224,7 +226,7 @@
+ static CSIEscape csiescseq;
+ static STREscape strescseq;
+ static int iofd = 1;
 -static int cmdfd;
 +static int cmdfd = -1;
+ static pid_t pid;
+ 
+ static const uchar utfbyte[UTF_SIZ + 1] = {0x80,    0, 0xC0, 0xE0, 0xF0};
 @@ -661,18 +663,8 @@
  execsh(char *cmd, char **args)
  {
@@ -89,22 +95,19 @@
  
  	switch (pid = fork()) {
  	case -1:
-@@ -787,12 +782,8 @@
- 	case 0:
+@@ -788,9 +783,8 @@
  		close(iofd);
  		close(m);
--		setsid(); /* create a new process group */
+ 		setsid(); /* create a new process group */
 -		dup2(s, 0);
 -		dup2(s, 1);
 -		dup2(s, 2);
--		if (ioctl(s, TIOCSCTTY, NULL) < 0)
--			die("ioctl TIOCSCTTY failed: %s\n", strerror(errno));
 +		if (dup2(s, 0) < 0 || dup2(s, 1) < 0 || dup2(s, 2) < 0)
 +			die("Cannot redirect shell standard I/O: %s\n", strerror(errno));
+ 		if (ioctl(s, TIOCSCTTY, NULL) < 0)
+ 			die("ioctl TIOCSCTTY failed: %s\n", strerror(errno));
  		if (s > 2)
- 			close(s);
- #ifdef __OpenBSD__
-@@ -868,19 +859,14 @@
+@@ -868,19 +862,14 @@
  	}
  }
  
@@ -127,7 +130,7 @@
  	while (n > 0) {
  		FD_ZERO(&wfd);
  		FD_ZERO(&rfd);
-@@ -925,16 +911,80 @@
+@@ -925,16 +914,90 @@
  	die("write error on tty: %s\n", strerror(errno));
  }
  
@@ -153,6 +156,16 @@
 +
 +	for (size_t i = 0; i < n; ++i) {
 +		unsigned char ch = s[i];
++		if ((settings.c_lflag & ISIG) && ch &&
++		    (ch == settings.c_cc[VINTR] || ch == settings.c_cc[VQUIT] ||
++		     ch == settings.c_cc[VSUSP])) {
++			/* The kernel signals the foreground group and flushes input. */
++			length = 0;
++			if (settings.c_lflag & ECHO)
++				twrite((char *)&ch, 1, 1);
++			ttywritestream((char *)&ch, 1);
++			continue;
++		}
 +		if (ch == '\033' && i + 1 < n &&
 +		    (s[i + 1] == '[' || s[i + 1] == 'O')) {
 +			/* This line editor has no cursor motion or history. */
@@ -200,22 +213,21 @@
  ttyresize(int tw, int th)
  {
 -	struct winsize w;
--
++	struct winsize w = {
++		.ws_row = term.row, .ws_col = term.col,
++		.ws_xpixel = tw, .ws_ypixel = th,
++	};
+ 
 -	w.ws_row = term.row;
 -	w.ws_col = term.col;
 -	w.ws_xpixel = tw;
 -	w.ws_ypixel = th;
 -	if (ioctl(cmdfd, TIOCSWINSZ, &w) < 0)
-+	struct winsize w = {
-+		.ws_row = term.row, .ws_col = term.col,
-+		.ws_xpixel = tw, .ws_ypixel = th,
-+	};
-+
 +	if (cmdfd >= 0 && ioctl(cmdfd, TIOCSWINSZ, &w) < 0)
  		fprintf(stderr, "Couldn't set window size: %s\n", strerror(errno));
  }
  
-@@ -2215,7 +2265,7 @@
+@@ -2215,7 +2278,7 @@
  	case '\v':   /* VT */
  	case '\n':   /* LF */
  		/* go to first col if the mode is set */
@@ -360,13 +372,15 @@
  	if (len == 1 && e->state & Mod1Mask) {
 --- a/config.def.h
 +++ b/config.def.h
-@@ -5,5 +5,5 @@
+@@ -5,7 +5,7 @@
   *
   * font: see http://freedesktop.org/software/fontconfig/fontconfig-user.html
   */
 -static char *font = "Liberation Mono:pixelsize=12:antialias=true:autohint=true";
 +static char *font = "DejaVu Sans Mono:pixelsize=15:antialias=true";
  static int borderpx = 2;
+ 
+ /*
 @@ -16,7 +16,7 @@
   * 4: value of shell in /etc/passwd
   * 5: value of shell in config.h

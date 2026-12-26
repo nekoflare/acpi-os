@@ -1,0 +1,20 @@
+--- ../target/acpi-kernel-xorg-desktop/livepatch/src/procfs.asl	2026-12-15 14:35:19.419728161 +0100
++++ ksrc/procfs.asl	1970-01-01 01:00:00.000000000 +0100
+@@ -451,7 +451,16 @@
+         XMOV (Local0 + One, Arg1 + PRNM, Local1)
+         Local0 += One + Local1
+         XSTB (Local0, 10)
+-        Local0 = PCAT (Local0 + One, "Uid:")
++        Local0 = PCAT (Local0 + One, "State:\t")
++        XSTB (Local0, PCSN (XVWD (Arg1 + PRTK, Ones), Arg1))
++        Local0 = PCAT (Local0 + One, "\nPid:\t")
++        Local0 = CDEC (Local0, XVWD (Arg1 + PRID, Ones))
++        Local0 = PCAT (Local0, "\nPPid:\t")
++        Local1 = Zero
++        Local2 = XVWD (Arg1 + PRPA, Ones)
++        If (Local2) { Local1 = XVWD (Local2 + PRID, Ones) }
++        Local0 = CDEC (Local0, Local1)
++        Local0 = PCAT (Local0, "\nUid:")
+         Local1 = 4
+         While (Local1)
+         {

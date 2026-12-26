@@ -16,7 +16,10 @@ enum { FOLLOW_CAST = 0x200, FOLLOW_COPY };
 typedef struct allocation {
     struct allocation *next;
     size_t size;
-    bool marked;
+    /* The collection that last reached this allocation. An epoch instead of a
+       flag needs no clearing pass, so marks a collection leaves on another
+       context's allocations can never hide live children from a later one. */
+    uint64_t mark_epoch;
     max_align_t storage[];
 } allocation;
 
@@ -30,12 +33,16 @@ struct aml_context {
     bool global_lock_held;
     aml_host host;
     value *held_mutex;
-    value slots[];
+    value *slots; /* The namespace: storage[] of the context that created it. */
+    void *collected_head; /* Allocation list head left by this context's last collection. */
+    value storage[];
 };
 
 /* The generated LLVM context has the same prefix and inline slot array. */
 _Static_assert(sizeof(void *) == 8 && sizeof(value) == 24 &&
-               offsetof(aml_context, slots) == 136, "unsupported runtime ABI");
+               offsetof(aml_context, slots) == 136 &&
+               offsetof(aml_context, collected_head) == 144 &&
+               offsetof(aml_context, storage) == 152, "unsupported runtime ABI");
 
 typedef struct {
     uint8_t *bytes;
@@ -154,6 +161,21 @@ void aml_objects_destroy(aml_context *ctx)
         entry = next;
     }
     free(ctx);
+}
+
+aml_context *aml_context_fork(aml_context *parent)
+{
+    if (!parent)
+        return NULL;
+    aml_context *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx)
+        return NULL;
+    ctx->steps = parent->steps;
+    ctx->integer_bytes = parent->integer_bytes;
+    ctx->slot_count = parent->slot_count;
+    ctx->host = parent->host;
+    ctx->slots = parent->slots;
+    return ctx;
 }
 
 void *aml_object_slot(aml_context *ctx)
@@ -336,6 +358,11 @@ static bool namespace_object_active(value v)
     return !state || state->integer_or_length == v.integer_or_length;
 }
 
+/* Advanced by each collection. Collections never overlap: the caller of a
+   collecting entry point has exclusive use of every context sharing the
+   namespace, so this needs no atomics. */
+static uint64_t collection_epoch;
+
 static bool mark(value v, unsigned depth)
 {
     if (v.type == AML_VALUE_INTEGER || v.type == UNINITIALIZED || v.type == RETIRED_SLOT ||
@@ -344,9 +371,9 @@ static bool mark(value v, unsigned depth)
     if (!depth)
         return false;
     allocation *entry = allocation_for(v.data);
-    if (entry->marked)
+    if (entry->mark_epoch == collection_epoch)
         return true;
-    entry->marked = true;
+    entry->mark_epoch = collection_epoch;
     if (v.type == AML_VALUE_PACKAGE || v.type == ELEMENT_REF) {
         const value *elements = v.data;
         size_t count = (entry->size - sizeof(*entry)) / sizeof(*elements);
@@ -363,40 +390,85 @@ static bool mark(value v, unsigned depth)
                 return false;
     } else if (v.type == FIELD) {
         const bit_field *field = v.data;
-        allocation_for(field->bytes)->marked = true;
+        allocation_for(field->bytes)->mark_epoch = collection_epoch;
     }
     return true;
 }
 
-/* List head left by the most recent collection, in any context. While a
-   context's head still equals it, nothing was allocated since that sweep, so
-   marking every slot again (the bulk of the cost) would find at most garbage
-   that predates it; that waits for the next collection that follows an
-   allocation. A stale match from another context only defers reclamation. */
-static allocation *collected_head;
+/* Gate between collection and ASL that runs without the caller's exclusive
+   access (a freestanding kernel's unlocked regions). Collections run under
+   that exclusion; they announce themselves with collection_pending and
+   sweep only once no unlocked region is running. A collection never waits
+   for regions to drain, because a region may itself need the exclusion
+   briefly: it skips instead and leaves the flag set, so new regions fall
+   back to the exclusive path until a later collection completes. Hosted
+   builds never enter a region, so the count stays zero. */
+static uint64_t unlocked_running;
+static uint32_t collection_pending;
+static uint64_t collection_skips;
 
+bool aml_unlocked_enter(void)
+{
+    if (__atomic_load_n(&collection_pending, __ATOMIC_SEQ_CST))
+        return false;
+    __atomic_fetch_add(&unlocked_running, 1, __ATOMIC_SEQ_CST);
+    /* Pairs with the pending store and count load in aml_objects_collect:
+       either the collector sees this region or the region sees the flag. */
+    if (__atomic_load_n(&collection_pending, __ATOMIC_SEQ_CST)) {
+        __atomic_fetch_sub(&unlocked_running, 1, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    return true;
+}
+
+void aml_unlocked_leave(void)
+{
+    __atomic_fetch_sub(&unlocked_running, 1, __ATOMIC_SEQ_CST);
+}
+
+uint64_t aml_collection_skips(void)
+{
+    return collection_skips;
+}
+
+/* While a context's list head still equals the one its last collection
+   left, it allocated nothing since that sweep, so marking every slot again
+   (the bulk of the cost) would find at most garbage that predates it; that
+   waits for the next collection that follows an allocation. Garbage another
+   context made by overwriting a global is likewise only deferred. */
 void aml_objects_collect(aml_context *ctx)
 {
     if (!ctx->allocations ||
-        ctx->allocations == __atomic_load_n(&collected_head, __ATOMIC_RELAXED))
+        ctx->allocations == ctx->collected_head)
         return;
+    __atomic_store_n(&collection_pending, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&unlocked_running, __ATOMIC_SEQ_CST)) {
+        /* collected_head still differs, so this context's next collecting
+           entry retries; the flag stays set until one gets through. */
+        ++collection_skips;
+        return;
+    }
+    ++collection_epoch;
     bool complete = true;
     for (uint64_t i = 0; complete && i < ctx->slot_count; ++i)
         complete = mark(ctx->slots[i], 64);
+    if (!complete) {
+        __atomic_store_n(&collection_pending, 0, __ATOMIC_RELEASE);
+        return;
+    }
     allocation **link = &ctx->allocations;
     while (*link) {
         allocation *entry = *link;
-        if (!entry->marked && complete) {
+        if (entry->mark_epoch != collection_epoch) {
             *link = entry->next;
             ctx->allocated -= entry->size;
             free(entry);
         } else {
-            entry->marked = false;
             link = &entry->next;
         }
     }
-    if (complete)
-        __atomic_store_n(&collected_head, ctx->allocations, __ATOMIC_RELAXED);
+    ctx->collected_head = ctx->allocations;
+    __atomic_store_n(&collection_pending, 0, __ATOMIC_RELEASE);
 }
 
 static bool is_reference(value v)

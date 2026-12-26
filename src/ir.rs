@@ -266,13 +266,36 @@ impl<'c> Value<'c> {
         Type(unsafe { LLVMGlobalGetValueType(self.0) }, PhantomData)
     }
 
+    /// Adds a function attribute: an enum attribute such as `noinline`
+    /// when `value` is `None`, otherwise a string attribute.
+    pub fn add_function_attribute(self, context: &'c Context, key: &str, value: Option<&str>) {
+        unsafe {
+            let attribute = match value {
+                None => {
+                    let kind = LLVMGetEnumAttributeKindForName(key.as_ptr().cast(), key.len());
+                    assert!(kind != 0, "unknown LLVM attribute {key}");
+                    LLVMCreateEnumAttribute(context.0, kind, 0)
+                }
+                Some(value) => LLVMCreateStringAttribute(
+                    context.0,
+                    key.as_ptr().cast(),
+                    key.len() as c_uint,
+                    value.as_ptr().cast(),
+                    value.len() as c_uint,
+                ),
+            };
+            LLVMAddAttributeAtIndex(self.0, FUNCTION_INDEX, attribute);
+        }
+    }
+
     /// The value of an integer constant, if this is one.
     /// Marks a load or store volatile.
     pub fn set_volatile(self) {
         unsafe { LLVMSetVolatile(self.0, 1) }
     }
 
-    /// Sets the alignment of a load, store, or atomic instruction.
+    /// Sets the alignment of a load, store, or atomic instruction, or of a
+    /// global object such as a function.
     pub fn set_alignment(self, bytes: u32) {
         unsafe { LLVMSetAlignment(self.0, bytes) }
     }
@@ -653,6 +676,8 @@ pub const RMW_OR: AtomicRmwOp = AtomicRmwOp(5);
 pub const RMW_XOR: AtomicRmwOp = AtomicRmwOp(6);
 
 pub const EXTERNAL: Linkage = Linkage(0);
+/// `LLVMWeakAnyLinkage`: interposable, so no pass may assume its body.
+pub const WEAK: Linkage = Linkage(5);
 pub const INTERNAL: Linkage = Linkage(8);
 pub const PRIVATE: Linkage = Linkage(9);
 
@@ -724,6 +749,13 @@ mod ffi {
             function: LLVMValueRef,
             index: c_uint,
             kind: c_uint,
+        ) -> LLVMAttributeRef;
+        pub fn LLVMCreateStringAttribute(
+            context: LLVMContextRef,
+            key: *const c_char,
+            key_length: c_uint,
+            value: *const c_char,
+            value_length: c_uint,
         ) -> LLVMAttributeRef;
         pub fn LLVMCreateEnumAttribute(
             context: LLVMContextRef,

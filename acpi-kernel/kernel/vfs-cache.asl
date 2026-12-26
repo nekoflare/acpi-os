@@ -268,7 +268,7 @@
 
     Method (VCLW, 0, NotSerialized)
     {
-        Return (VCPC >= VCMX || PTOT - PUSE < VCLO)
+        Return (VCPC >= VCMX || PAVL () < VCLO)
     }
 
     // Make room before mapping another page, oldest windows first, and

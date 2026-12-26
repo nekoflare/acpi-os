@@ -595,7 +595,7 @@
         Else { XSTQ (Arg0 + INQH, Local0) }
         XSTQ (Arg0 + INQT, Local0)
         XSTQ (Arg0 + INQN, XVWD (Arg0 + INQN, Ones) + One)
-        SKCH = One
+        XWKA ()
     }
 
     // The UDP socket for a datagram to Arg0 port Arg1 from Arg2 port Arg3:
@@ -645,11 +645,11 @@
         If (!Local3) { Return () }
         If (!XVWD (Local3 + INRP, Ones)) { Return () }
         XSTQ (Local3 + INER, Local1)
-        SKCH = One
+        XWKA ()
     }
 
     // shutdown, setsockopt or getsockopt for task Arg0 with syscall frame
-    // Arg1. AF_UNIX sockets do not support them yet.
+    // Arg1, for either socket family.
     Method (INSY, 2, NotSerialized)
     {
         Local0 = XVWD (Arg1 + 14 * 8, Ones)
@@ -665,7 +665,7 @@
         {
             If (XVWD (Local1, Ones) == XADR (SKND))
             {
-                If (Local0 == 48) { Return (Zero - 38) } // shutdown
+                If (Local0 == 48) { Return (SKSH (Local1, XVWD (Arg1 + 9 * 8, Ones) & 0xFFFFFFFF)) }
                 Return (SKOP (Arg0, Local1, Local0 == 55, XVWD (Arg1 + 9 * 8, Ones) & 0xFFFFFFFF,
                     XVWD (Arg1 + 12 * 8, Ones) & 0xFFFFFFFF, XVWD (Arg1 + 5 * 8, Ones),
                     XVWD (Arg1 + 7 * 8, Ones)))
@@ -688,7 +688,7 @@
         If (Arg1 > 2) { Return (Zero - 22) }
         If (XVWD (Arg0 + INTY, Ones) == One) { Return (TPSH (Arg0, Arg1)) }
         XSTQ (Arg0 + INSH, XVWD (Arg0 + INSH, Ones) | (Arg1 + One))
-        SKCH = One
+        XWKA ()
         If (XVWD (Arg0 + INTY, Ones) != 2 || !XVWD (Arg0 + INRP, Ones)) { Return (Zero - 107) }
         Return (Zero)
     }
@@ -911,7 +911,7 @@
             Local0 = Zero
             If (ELWD (XADR (INAL), Zero, 4)) { Local0 = 0x800 }
             XSTQ (Arg1 + SKFL, Local0)
-            SKCH = One
+            XWKA ()
             Return (Zero)
         }
         If (Arg2 == 0x541B || Arg2 == 0x5411) // FIONREAD (SIOCINQ), SIOCOUTQ

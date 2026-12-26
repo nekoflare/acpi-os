@@ -1,0 +1,42 @@
+#!/bin/sh
+# Alpine's apk (recipes/apk-tools) managing / with Alpine's v3.25 repositories
+# (/etc/apk/repositories, keys in /etc/apk/keys).
+#
+# The package database is created on first use rather than packed, so
+# restaging the image never resets the record of what apk installed. Before
+# that, the files the image itself ships in /lib, /usr/lib, the bin
+# directories and /etc are listed in /lib/apk/acpi-base-files. Alpine packages
+# may replace them (musl's loader, libssl, libz, busybox, the CA bundle), so
+# after every change the packages that now own one are added to the world:
+# removing whatever pulled them in must never delete a file the rest of the
+# system, apk included, needs.
+apk=/usr/lib/apk-tools/apk
+base=/lib/apk/acpi-base-files
+
+if [ ! -e "$base" ]; then
+    mkdir -p /lib/apk || exit
+    { find /lib /usr/lib /bin /sbin /usr/bin /usr/sbin -maxdepth 1 ! -type d -print0
+      find /etc ! -type d -print0; } > "$base.tmp" 2>/dev/null
+    mv -f "$base.tmp" "$base" || exit
+fi
+if [ ! -e /lib/apk/db/installed ]; then
+    "$apk" --initdb --quiet add || exit
+fi
+
+"$apk" "$@"
+status=$?
+
+changed=
+for arg do
+    case $arg in add|del|fix|upgrade) changed=1 ;; esac
+done
+if [ -n "$changed" ]; then
+    missing=$(xargs -0 "$apk" --quiet info --who-owns < "$base" 2>/dev/null | sort -u |
+        awk 'NR == FNR { sub(/[<>=~].*/, ""); world[$0] = 1; next } NF && !($0 in world)' \
+            /etc/apk/world -)
+    if [ -n "$missing" ]; then
+        echo "apk: keeping $(echo $missing) (they replaced files of the base system)" >&2
+        "$apk" --quiet add $missing || status=$?
+    fi
+fi
+exit "$status"
